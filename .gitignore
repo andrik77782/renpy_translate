@@ -1,0 +1,27 @@
+# Local game, pipeline and runtime data
+/workspace/
+/cache/
+/build/
+/logs/
+/game/
+/tools/
+/vars.txt
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env*
+!.env.example
+/config.local.json
+/.mamay-config-*.json
+**/backups/
+*.bak
+*~
+*.zip
+*.rpa
+*.rpy
+*.rpyc
+*.rpyb
+
+# Public example replaces the local configuration
+/config.json

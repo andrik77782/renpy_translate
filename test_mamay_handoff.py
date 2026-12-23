@@ -1,0 +1,357 @@
+"""Narrow, GPU-free tests for the Mamay handoff wrapper."""
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+import translate_with_mamay as T
+
+FIT_LINE = "W operator (): failed to fit params to free device memory: n_gpu_layers already set by user to 999, abort"
+EVAL_LINE = "eval time =  592927.91 ms /   708 tokens (  838.65 ms per token,     1.19 tokens per second)"
+TG_LINE = "n_gen =    100, tg =   1.16 t/s, tg_3s =   1.18 t/s"
+
+
+class TestMamayHandoff(unittest.TestCase):
+    def test_temp_config_and_pipeline_args(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            raw = {
+                "sdk_dir": "sdk",
+                "workspace": "ws",
+                "llm": {"base_url": "http://old/v1", "model": "old", "temperature": 0.7},
+                "mamay": {
+                    "gguf": "models/mamay.gguf",
+                    "base_url": "http://127.0.0.1:10108/v1",
+                    "request_timeout": 1800,
+                },
+            }
+            cfg = T.absolutize_config(raw, root)
+            with mock.patch.object(T, "ROOT", root):
+                temp = T.make_temp_config(cfg, "reported-mamay-id")
+                data = json.loads(temp.read_text(encoding="utf-8"))
+                self.assertEqual(data["llm"]["model"], "reported-mamay-id")
+                self.assertEqual(data["llm"]["base_url"], "http://127.0.0.1:10108/v1")
+                self.assertFalse(data["llm"]["json_schema"])
+                self.assertEqual(data["llm"]["extra_body"], {})
+                self.assertEqual(data["llm"]["timeout"], 1800)
+                self.assertEqual(data["workspace"], str((root / "ws").resolve()))
+                self.assertEqual(data["mamay"]["gguf"], str((root / "models/mamay.gguf").resolve()))
+                self.assertEqual(cfg["llm"], raw["llm"])
+                temp.unlink()
+
+        _config, args = T.parse_cli([])
+        self.assertEqual(args, ["translate", "--only", "Step 1/*", "--limit", "200", "--force"])
+        _config, args = T.parse_cli(["translate", "--only", "Step 2/*", "--limit", "3", "--force"])
+        command = T.pipeline_command("python", args, "temp.json")
+        self.assertEqual(command[2:-2], args)
+        self.assertEqual(command[-2:], ["--config", "temp.json"])
+
+    def test_nested_server_tree_kills_root_and_waits_for_whole_tree(self):
+        model = r"C:\local_models\mistral nano-basalt\NemoChonk-Nano-95B-A7B-Uncensored-MXFP4-MTP.basalt"
+        original = {
+            "port": 10107, "host": "127.0.0.1", "model": model,
+            "stop_timeout": 1, "vram_timeout": 1,
+        }
+        processes = [
+            {"ProcessId": 6532, "ParentProcessId": 16756, "Name": "basalt.exe",
+             "CommandLine": r".\bin\basalt.exe serve \"" + model + r"\" --port 10107"},
+            {"ProcessId": 14224, "ParentProcessId": 6532, "Name": "python.exe",
+             "CommandLine": r"C:\basalt090\.venv\python.exe -m serve.server --model \"" + model + r"\" --port 10107"},
+            {"ProcessId": 15608, "ParentProcessId": 14224, "Name": "python.exe",
+             "CommandLine": r"C:\python.exe -m serve.server --model \"" + model + r"\" --port 10107"},
+            {"ProcessId": 20132, "ParentProcessId": 15608, "Name": "basalt.exe",
+             "CommandLine": r"C:\basalt090\bin\basalt.exe --serve --model \"" + model + r"\""},
+            # These must not become kill candidates merely because they are nearby.
+            {"ProcessId": 999, "ParentProcessId": 4, "Name": "python.exe",
+             "CommandLine": "python -m unrelated.server"},
+            {"ProcessId": 16756, "ParentProcessId": 4, "Name": "cmd.exe",
+             "CommandLine": "cmd.exe /c launcher.bat 10107"},
+        ]
+        with mock.patch.object(T, "listening_pids", return_value={15608}), \
+                mock.patch.object(T, "read_processes", return_value=processes), \
+                mock.patch.object(T, "stop_process_tree") as kill, \
+                mock.patch.object(T, "wait_for_port_free") as port_free, \
+                mock.patch.object(T, "wait_for_vram_release") as vram_free, \
+                mock.patch.object(T, "log"):
+            stopped = T.stop_original_server(original)
+        kill.assert_called_once_with(6532)
+        port_free.assert_called_once_with("127.0.0.1", 10107, 1)
+        self.assertEqual(set(vram_free.call_args[0][0]), {6532, 14224, 15608, 20132})
+        self.assertNotIn(999, stopped)
+        self.assertNotIn(16756, stopped)
+
+    def _run_handoff_case(self, run_kwargs, stop_kwargs=None, restore_kwargs=None, server_log=""):
+        with tempfile.TemporaryDirectory() as directory:
+            temp = Path(directory) / "temp-config.json"
+            temp.write_text("{}", encoding="utf-8")
+            cfg = {
+                "llm": {"model": "nemochonk-original"},
+                "sdk_dir": "sdk",
+                "mamay": {
+                    "base_url": "http://127.0.0.1:10108/v1",
+                    "host": "127.0.0.1", "port": 10108, "alias": "mamay",
+                    "startup_timeout": 1, "smoke_timeout": 1,
+                    "request_timeout": 1800, "pipeline_timeout": 1234, "stop_timeout": 1,
+                    "original": {
+                        "port": 10107, "host": "127.0.0.1",
+                        "base_url": "http://127.0.0.1:10107/v1", "model": "original.basalt",
+                    },
+                },
+            }
+            process = SimpleNamespace(pid=123)
+            with mock.patch.object(T, "read_config", return_value=cfg), \
+                    mock.patch.object(T, "stop_original_server", return_value=[6532]), \
+                    mock.patch.object(T, "ensure_port_available"), \
+                    mock.patch.object(T, "start_mamay", return_value=(process, 0)), \
+                    mock.patch.object(T, "read_server_log", return_value=server_log), \
+                    mock.patch.object(T, "wait_for_server", return_value={"data": [{"id": "mamay"}]}), \
+                    mock.patch.object(T, "smoke_chat", return_value="OK"), \
+                    mock.patch.object(T, "make_temp_config", return_value=temp), \
+                    mock.patch.object(T, "sdk_python", return_value="python"), \
+                    mock.patch.object(T, "stop_mamay", **(stop_kwargs or {})) as stop_mamay, \
+                    mock.patch.object(T, "restore_original", **(restore_kwargs or {})) as restore, \
+                    mock.patch.object(T, "log") as log, \
+                    mock.patch.object(T, "run_pipeline", **run_kwargs) as run:
+                code = T.run_handoff("config.json", T.DEFAULT_PIPELINE_ARGS)
+                if run.call_count:
+                    self.assertEqual(run.call_args[0][1], 1234)
+                    self.assertEqual(run.call_args[0][2], 1)
+                temp_exists = temp.exists()
+            return code, stop_mamay.call_count, restore.call_count, run.call_count, temp_exists, log
+
+    def test_restore_on_success_failure_interrupt_and_timeout(self):
+        cases = [
+            ({"return_value": 0}, 0),
+            ({"return_value": 7}, 7),
+            ({"side_effect": KeyboardInterrupt()}, 130),
+            ({"side_effect": T.PipelineTimeoutError("timeout")}, 124),
+        ]
+        for run_kwargs, expected in cases:
+            with self.subTest(expected=expected):
+                code, stopped, restored, ran, temp_exists, _log = self._run_handoff_case(run_kwargs)
+                self.assertEqual(code, expected)
+                self.assertEqual(stopped, 1)
+                self.assertEqual(restored, 1)
+                self.assertEqual(ran, 1)
+                self.assertFalse(temp_exists)
+
+    def test_pipeline_timeout_stops_process_tree(self):
+        process = mock.Mock()
+        process.pid = 4242
+        process.wait.side_effect = [
+            subprocess.TimeoutExpired(cmd=["pipeline"], timeout=0.01), 0,
+        ]
+        with mock.patch.object(T.subprocess, "Popen", return_value=process) as popen, \
+                mock.patch.object(T, "stop_process_tree") as kill, \
+                mock.patch.object(T, "log"):
+            with self.assertRaises(T.PipelineTimeoutError):
+                T.run_pipeline(["python", "pipeline.py"], 0.01, 2)
+        kill.assert_called_once_with(4242)
+        self.assertEqual(process.wait.call_args_list, [
+            mock.call(timeout=0.01), mock.call(timeout=2),
+        ])
+        self.assertEqual(popen.call_args.kwargs["stdin"], subprocess.DEVNULL)
+
+    def test_cleanup_and_restore_tracebacks_preserve_pipeline_failure(self):
+        code, stopped, restored, ran, temp_exists, log = self._run_handoff_case(
+            {"return_value": 7},
+            {"side_effect": OSError(22, "Invalid argument")},
+            {"side_effect": OSError(22, "Invalid argument")},
+        )
+        self.assertEqual(code, 7)
+        self.assertEqual((stopped, restored, ran), (1, 1, 1))
+        self.assertFalse(temp_exists)
+        messages = "\n".join(str(call.args[0]) for call in log.call_args_list)
+        self.assertIn("pipeline exited with code 7", messages)
+        self.assertIn("Mamay cleanup failed:", messages)
+        self.assertIn("restore failed:", messages)
+        self.assertGreaterEqual(messages.count("Traceback"), 2)
+        self.assertIn("Invalid argument", messages)
+
+    def test_restore_launcher_is_detached_minimized_with_devnull(self):
+        with tempfile.TemporaryDirectory() as directory:
+            launcher = Path(directory) / "restore.bat"
+            launcher.write_text("@echo off\r\npause\r\n", encoding="utf-8")
+            with mock.patch.object(T.os, "name", "nt"), \
+                    mock.patch.object(T.subprocess, "Popen") as popen, \
+                    mock.patch.object(T.subprocess, "STARTUPINFO", lambda: SimpleNamespace(
+                        dwFlags=0, wShowWindow=0), create=True), \
+                    mock.patch.object(T.subprocess, "STARTF_USESHOWWINDOW", 1, create=True), \
+                    mock.patch.object(T.subprocess, "CREATE_NEW_CONSOLE", 0x10, create=True), \
+                    mock.patch.object(T.subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200, create=True):
+                T.start_restore_launcher(launcher)
+            command = popen.call_args.args[0]
+            kwargs = popen.call_args.kwargs
+            self.assertEqual(command, ["cmd.exe", "/c", str(launcher)])
+            self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
+            self.assertEqual(kwargs["stdout"], subprocess.DEVNULL)
+            self.assertTrue(kwargs["creationflags"] & 0x10)
+            self.assertTrue(kwargs["creationflags"] & 0x200)
+            self.assertEqual(kwargs["startupinfo"].wShowWindow, 6)
+            self.assertTrue(kwargs["close_fds"])
+
+    def test_restore_original_verifies_health_models_and_model(self):
+        with tempfile.TemporaryDirectory() as directory:
+            launcher = Path(directory) / "restore.bat"
+            launcher.write_text("@echo off\r", encoding="utf-8")
+            mamay = {
+                "restore_launcher": str(launcher),
+                "original": {
+                    "base_url": "http://127.0.0.1:10107/v1",
+                    "model": "original.basalt", "startup_timeout": 9,
+                },
+            }
+            with mock.patch.object(T, "start_restore_launcher") as start, \
+                    mock.patch.object(T, "wait_for_server", return_value={
+                        "data": [{"id": "NemoChonk-original"}]
+                    }) as wait, \
+                    mock.patch.object(T, "log"):
+                T.restore_original({"llm": {"model": "nemochonk-original"}}, mamay)
+            start.assert_called_once_with(launcher)
+            wait.assert_called_once_with("http://127.0.0.1:10107/v1", 9)
+
+
+    def test_server_log_offset_and_fit_problem(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            log_file = root / "logs" / "mamay_server.log"
+            log_file.parent.mkdir(parents=True)
+            old = b"old server output\n"
+            log_file.write_bytes(old)
+            appended = (FIT_LINE + "\n").encode("utf-8")
+            mamay = {
+                "llama_server": "llama-server.exe", "gguf": "mamay.gguf",
+                "context": 32768, "gpu_layers": 999, "host": "127.0.0.1",
+                "port": 10108, "alias": "mamay", "parallel": 1,
+            }
+            with mock.patch.object(T, "ROOT", root), \
+                    mock.patch.object(T, "log"), \
+                    mock.patch.object(T.subprocess, "Popen", return_value="process") as popen:
+                process, offset = T.start_mamay(mamay)
+                self.assertEqual(process, "process")
+                self.assertEqual(offset, len(old))
+                with log_file.open("ab") as stream:
+                    stream.write(appended)
+                self.assertEqual(T.read_server_log(offset), appended.decode("utf-8"))
+            popen.assert_called_once()
+            self.assertEqual(T.mamay_fit_problem(appended.decode("utf-8")), FIT_LINE)
+            self.assertIsNone(T.mamay_fit_problem(
+                "server ready\nn_gpu_layers already set by user to 999\n"))
+
+    def test_fit_and_speed_parsers(self):
+        self.assertEqual(T.mamay_fit_problem(FIT_LINE), FIT_LINE)
+        abort_only = "W operator (): n_gpu_layers already set by user to 999, abort"
+        self.assertEqual(T.mamay_fit_problem(abort_only), abort_only)
+        self.assertIsNone(T.mamay_fit_problem("healthy server output"))
+        self.assertAlmostEqual(T.last_eval_tokens_per_second(EVAL_LINE), 1.19)
+        self.assertAlmostEqual(T.last_eval_tokens_per_second(TG_LINE), 1.16)
+        self.assertAlmostEqual(T.last_eval_tokens_per_second("tg = 28.5 t/s"), 28.5)
+        self.assertIsNone(T.last_eval_tokens_per_second(""))
+        self.assertAlmostEqual(
+            T.last_eval_tokens_per_second(EVAL_LINE + "\n" + "tg = 28.5 t/s"), 28.5)
+
+    def test_fit_guardrail_skips_pipeline_and_restores(self):
+        with mock.patch.object(T.subprocess, "Popen") as popen:
+            code, stopped, restored, ran, _temp_exists, log = self._run_handoff_case(
+                {"return_value": 0}, server_log=FIT_LINE)
+        self.assertNotEqual(code, 0)
+        self.assertEqual((stopped, restored, ran), (1, 1, 0))
+        popen.assert_not_called()
+        messages = "\n".join(str(call.args[0]) for call in log.call_args_list)
+        self.assertIn(FIT_LINE, messages)
+        self.assertIn("gpu_layers", messages)
+        self.assertIn("context", messages)
+        self.assertIn("GGUF", messages)
+
+    def test_speed_guardrail_skips_pipeline_and_restores(self):
+        code, stopped, restored, ran, _temp_exists, log = self._run_handoff_case(
+            {"return_value": 0}, server_log=EVAL_LINE)
+        self.assertNotEqual(code, 0)
+        self.assertEqual((stopped, restored, ran), (1, 1, 0))
+        messages = "\n".join(str(call.args[0]) for call in log.call_args_list)
+        self.assertIn("tps=1.19", messages)
+        self.assertIn("min_tokens_per_second=5.0", messages)
+
+    def test_missing_speed_only_logs_warning(self):
+        code, stopped, restored, ran, _temp_exists, log = self._run_handoff_case(
+            {"return_value": 0})
+        self.assertEqual(code, 0)
+        self.assertEqual((stopped, restored, ran), (1, 1, 1))
+        messages = "\n".join(str(call.args[0]) for call in log.call_args_list)
+        self.assertIn("WARNING: Mamay tokens per second not found", messages)
+
+    def test_log_survives_broken_stdout(self):
+        class BrokenStdout:
+            def write(self, _text):
+                raise OSError(22, "Invalid argument")
+
+            def flush(self):
+                raise OSError(22, "Invalid argument")
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with mock.patch.object(T, "ROOT", root), \
+                    mock.patch.object(T.sys, "stdout", BrokenStdout()):
+                T.log("broken stdout probe")
+            contents = (root / "logs" / "mamay_handoff.log").read_text(encoding="utf-8")
+            self.assertIn("broken stdout probe", contents)
+
+    def test_open_child_log_uses_temporary_root(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with mock.patch.object(T, "ROOT", root):
+                with T.open_child_log() as stream:
+                    self.assertFalse(stream.closed)
+                    self.assertEqual(
+                        Path(stream.name).resolve(),
+                        (root / "logs" / "mamay_handoff.log").resolve(),
+                    )
+                    stream.write("child output\n")
+                contents = (root / "logs" / "mamay_handoff.log").read_text(encoding="utf-8")
+                self.assertEqual(contents, "child output\n")
+
+    def test_popen_children_have_explicit_stdio(self):
+        process = mock.Mock()
+        process.wait.return_value = 0
+        mamay = {
+            "llama_server": "llama-server.exe", "gguf": "mamay.gguf",
+            "context": 32768, "gpu_layers": 999, "host": "127.0.0.1",
+            "port": 10108, "alias": "mamay", "parallel": 1,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with mock.patch.object(T, "ROOT", root), \
+                    mock.patch.object(T.subprocess, "Popen", return_value=process) as popen, \
+                    mock.patch.object(T, "log"):
+                self.assertEqual(T.run_pipeline(["python", "pipeline.py"], 1), 0)
+                kwargs = popen.call_args.kwargs
+                self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
+                self.assertIs(kwargs["stdout"], kwargs["stderr"])
+                self.assertTrue(kwargs["close_fds"])
+                self.assertEqual(Path(kwargs["stdout"].name).parent, root / "logs")
+
+                popen.reset_mock()
+                popen.return_value = "server"
+                self.assertEqual(T.start_mamay(mamay)[0], "server")
+                kwargs = popen.call_args.kwargs
+                self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
+                self.assertIs(kwargs["stdout"], kwargs["stderr"])
+                self.assertTrue(kwargs["close_fds"])
+
+    def test_stop_mamay_inspection_failure_still_kills_known_pid(self):
+        process = SimpleNamespace(pid=123)
+        mamay = {"port": 10108, "host": "127.0.0.1", "stop_timeout": 1}
+        with mock.patch.object(T, "listening_pids", side_effect=OSError(22, "Invalid argument")), \
+                mock.patch.object(T, "stop_process_tree") as kill, \
+                mock.patch.object(T, "wait_for_port_free"), \
+                mock.patch.object(T, "log"):
+            with self.assertRaisesRegex(RuntimeError, "Mamay cleanup inspection"):
+                T.stop_mamay(process, mamay)
+        kill.assert_called_once_with(123)
+
+
+if __name__ == "__main__":
+    unittest.main()

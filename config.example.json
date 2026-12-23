@@ -1,0 +1,56 @@
+{
+    "game_dir": "workspace/game",
+    "sdk_dir": "renpy-sdk",
+    "unrpyc": "tools/unrpyc-master/unrpyc.py",
+    "workspace": "workspace",
+    "cache": "cache/translations.jsonl",
+    "glossary": "glossary.json",
+    "fonts_dir": "assets/fonts",
+    "build_dir": "build",
+    "test_game_dir": "",
+    "keep_fonts": [
+        "*icon*",
+        "*awesome*"
+    ],
+    "batch_size": 10,
+    "retries": 3,
+    "llm": {
+        "base_url": "http://localhost:10107/v1",
+        "model": "nemochonk-nano-95b-a7b-uncensored-mxfp4",
+        "temperature": 0.3,
+        "json_schema": true,
+        "extra_body": {
+            "chat_template_kwargs": {
+                "enable_thinking": false
+            }
+        },
+        "timeout": 1800
+    },
+    "mamay": {
+        "gguf": "models/MamayLM-Gemma-3-27B-IT-v2.0-Q8_0.gguf",
+        "llama_server": "llama.cpp/build/bin/Release/llama-server.exe",
+        "restore_launcher": "basalt090/start_basalt_10107.bat",
+        "base_url": "http://127.0.0.1:10108/v1",
+        "host": "127.0.0.1",
+        "port": 10108,
+        "alias": "mamay",
+        "context": 32768,
+        "gpu_layers": 999,
+        "parallel": 1,
+        "startup_timeout": 300,
+        "smoke_timeout": 120,
+        "request_timeout": 1800,
+        "pipeline_timeout": 21600,
+        "stop_timeout": 60,
+        "min_tokens_per_second": 5.0,
+        "original": {
+            "port": 10107,
+            "host": "127.0.0.1",
+            "base_url": "http://127.0.0.1:10107/v1",
+            "model": "models/NemoChonk-Nano-95B-A7B-Uncensored-MXFP4-MTP.basalt",
+            "startup_timeout": 300,
+            "stop_timeout": 60,
+            "vram_timeout": 120
+        }
+    }
+}

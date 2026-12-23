@@ -1,0 +1,142 @@
+# TASK_SPEC — 2026-12-23 (Git commit cleanup)
+
+## Вузьке ТЗ: усунути warnings першого коміту
+
+Після GitHub publication коміту git show --check повернув три warnings: TASK_SPEC.md:134 new blank line at EOF, assets/fonts/OFL.txt:21 trailing whitespace, pipeline.py:207 trailing whitespace. Для @coder:
+1. Видалити лише ці whitespace-помилки, не змінюючи змісту або логіки. У pipeline.py прибрати пробіл після depth += c in "([" ; у OFL.txt прибрати trailing space у рядку про fonts; у TASK_SPEC.md прибрати зайву порожню лінію в кінці файлу.
+2. Додати ці три файли до індексу та виконати git commit --amend --no-edit, зберігаючи повідомлення Initial commit і автора andrik77782.
+3. Перевірити git status --porcelain=v1 (має бути порожнім) і git show --check --format= HEAD (exit 0, без warnings). Не робити push, remote, unit tests або живі LLM-запуски.
+
+# TASK_SPEC — 2026-12-23 (GitHub publication)
+
+## Вузьке ТЗ: підготовка першого коміту для GitHub
+
+Контекс: D:\llm\renpy_translate не є Git-репозиторієм. Потрібно підготувати проєкт до публікації, ігноруючи ігрові файли, бекапи й локальні дані, та зробити перший коміт від акаунта andrik77782.
+
+Для @coder:
+1. Не змінювати логіку pipeline.py, translate_with_mamay.py, генераторів, тестів і оригінальні .rpy/.rpa. Не запускати живі LLM-сервери й повний переклад.
+2. Додати кореневий .gitignore. Обов'язково ігнорувати: /workspace/, /cache/, /build/, /logs/, /game/, /tools/, /vars.txt, __pycache__/, *.py[cod], .venv/, venv/, .env* (крім .env.example), /config.local.json, /.mamay-config-*.json, **/backups/, *.bak, *~, *.zip, *.rpa, *.rpy, *.rpyc, *.rpyb. assets/fonts/ має залишатися в репозиторії разом із ліцензією OFL.
+3. Для публічної збірки додати /config.json до .gitignore і створити валідний config.example.json на основі поточного config.json, але без локальних абсолютних шляхів до Steam, SDK, GGUF, llama-server, launcher і моделі. Залишити структура config і налаштування LLM/Mamay без змін; у example використати зрозумілі relative/placeholder шляхи. Оновити README.md: перед першим запуском скопіювати config.example.json у config.json і відредагувати локальні шляхи.
+4. Виконати git init у D:\llm\renpy_translate. Налаштувати лише для цього репозиторію user.name=andrik77782 і user.email=andrik77782@users.noreply.github.com. Не змінювати global Git-конфігурацію.
+5. git add .; перевірити git diff --cached --check і git ls-files. У індексі мають бути код, тести, документація, glossary.json, config.example.json, assets/fonts і .gitignore; у індексі не мають бути workspace/, cache/, logs/, build/, game/, tools/, vars.txt, бекапи, .env, config.json, zip/rpa/rpy/rpyc та __pycache__.
+6. Створити перший коміт із повідомленням "Initial commit". Не робити push і не додавати remote без запиту користувача.
+7. Після коміту повернути фактичні git status --short, git log -1 --format=fuller, git ls-files та список проігнорованих шляхів. Не змінювати TASK_SPEC.md.
+
+# TASK_SPEC — 2026-12-23 (після живого прогону Mamay 06:36–10:01)
+
+Контекст живого прогону (факти з logs/mamay_handoff.log, logs/mamay_server.log, exit 0, Nemo відновлено):
+- pipeline обробив 200 рядків у Step 1/fall_ended/fall_end1.rpy; нових заповнених діалогів +98; 1 рядок відхилено валідатором (втрачено/продубльовано [[VAR_0]]);
+- швидкість Mamay tg = 1.19 t/s, бо llama.cpp при старті написав:
+  "W operator (): failed to fit params to free device memory: n_gpu_layers already set by user to 999, abort"
+  (Q8_0 GGUF 26.74 GiB на 16 GiB RTX 5070 Ti, context 32768);
+- попередня спроба 02:02–04:03 впала: "pipeline exited with code 120 | Mamay cleanup: [Errno 22] Invalid argument | restore: [Errno 22] Invalid argument", Nemo тоді лишився невідновленим.
+
+Усі три експерименти нижче — GPU-free: НЕ запускати llama-server, Nemo, Mamay і pipeline з реальною LLM. Лише код + unit tests.
+
+## Експеримент 1 (пункт 4): guardrail проти CPU-fallback Mamay
+Мета: падати одразу з ясною помилкою, якщо Mamay не влазить у VRAM, замість того щоб палити години на 1.19 t/s.
+
+translate_with_mamay.py:
+1. start_mamay(): перед Popen запам'ятати поточний розмір logs/mamay_server.log (offset) і повертати (process, offset). Новий helper read_server_log(offset) читає лише байти, дописані цим запуском.
+2. Нова функція mamay_fit_problem(text) -> str | None: повертає рядок-докази, якщо в тексті є (без урахування регістру):
+   - "failed to fit params" (реальний рядок вище — вставити його в тест дослівно);
+   - або рядок, що містить одночасно "n_gpu_layers already set by user" і "abort".
+3. Нова функція last_eval_tokens_per_second(text) -> float | None: бере ОСТАННЄ входження у тексті або "eval time = ... (X tokens per second)" (реальний формат: "eval time =  592927.91 ms /   708 tokens (  838.65 ms per token,     1.19 tokens per second)"), або "tg = X t/s" (формат: "n_gen = 100, tg = 1.16 t/s, tg_3s = 1.18 t/s"). Якщо нічого немає — None.
+4. run_handoff(): після wait_for_server і ДО запуску pipeline:
+   - прочитати новий шматок логу; якщо mamay_fit_problem(chunk) — raise RuntimeError з цитатою рядка і підказкою (mamay.gpu_layers / mamay.context / менший квант GGUF). Наявний finally має прибрати Mamay і відновити Nemo.
+   - після smoke_chat перевірити швидкість: tps = last_eval_tokens_per_second(chunk); якщо tps is not None і tps < float(mamay.get("min_tokens_per_second", 5.0)) — raise RuntimeError з фактичним tps і порогом (модель, схоже, на CPU). Якщо tps is None — лише log() попередження, не падати.
+   - у жодному разі не запускати pipeline, якщо спрацював guardrail.
+5. config.json → mamay: додати "min_tokens_per_second": 5.0 (решта — без змін; llm не чіпати).
+6. test_mamay_handoff.py: нові GPU-free тести:
+   - mamay_fit_problem(реальний рядок "failed to fit params...") правдивий; на здоровому лозі — None;
+   - last_eval_tokens_per_second на реальному рядку "1.19 tokens per second" ≈ 1.19; на "tg = 28.5 t/s" ≈ 28.5; на порожньому тексті — None;
+   - run_handoff із замоканими stop_original_server/start_mamay/wait_for_server/smoke_chat/stop_mamay/restore_original і шматком логу з fit-попередженням: повертає ненульовий код, pipeline Popen НЕ викликався, restore_original викликався;
+   - існуючі 7 тестів test_mamay_handoff.py і test_pipeline.py мають далі проходити.
+Перевірка: python -m py_compile translate_with_mamay.py pipeline.py test_mamay_handoff.py; python -m unittest -v test_mamay_handoff.py; python -m unittest -v test_pipeline.py (Python SDK: D:\renpy-sdk\x\renpy-8.6.2-sdk\lib\py3-windows-x86_64\python.exe).
+
+## Експеримент 2 (борг): втрачений [[VAR_0]] у рядку [qiu.nickname]
+Факт: рядок "Well, either way, that meant every one of you would be going to the dance hall. [qiu.nickname]'s parents had already promised to drive you. You couldn't miss it." (блок fall_end1_2cab9ea0) лишився "" через "втрачено або продубльовано [[VAR_0]]" після всіх retries.
+Мета: мінімальний фікс + diagnosability, без зміни логіки для решти рядків.
+pipeline.py:
+1. restore(translated, source, tokens): якщо плейсхолдер зник/продубльований, але original — це VAR (t[0] == "[" і не "[["), спробувати «демаскування»: замінити в translated входження літерала original (напр. "[qiu.nickname]") на placeholder ph; далі звичайна перевірка. Якщо після цього всі умови виконані — прийняти. Це має бути обмежено лише VAR і лише коли count(original) == 1. Ризик невідомого тексту не збільшувати.
+2. У повідомлення про невдачу (failures / translate_batch) додати сирий текст від моделі, обрізаний до ~160 символів (щоб наступний прогін показав, що саме повернула LLM). Не логувати весь батч.
+3. test_pipeline.py: regression-тест на реальний рядок (protect → підставлений переклад із [qiu.nickname] замість [[VAR_0]] → restore приймає і повертає [qiu.nickname]); тест, що справжня втрата (без плейсхолдера взагалі) далі відхиляється; тест, що дубль [[VAR_0]] відхиляється.
+
+## Експеримент 3 (борг): [Errno 22] Invalid argument у cleanup/restore
+Факт: 04:03 pipeline вийшов з кодом 120 (CPython: помилка flush stdout при виході) і далі netstat/restore впали з [Errno 22] (Windows ERROR_INVALID_PARAMETER = 87 → errno 22). Найімовірніша причина: wrapper успадкував недійсні std-хендли (батьківська консоль/пайп закрився), а кожен subprocess.run/Popen без явного stdio передає їх далі.
+Мета: wrapper не залежить від успадкованих std-хендлів.
+translate_with_mamay.py:
+1. Новий helper (напр. child_stdio_log()) -> відкритий файл logs/mamay_handoff.log в append; усі дочірні процеси (netstat, powershell, taskkill, nvidia-smi, pipeline Popen, llama-server Popen) отримують явні stdout/stderr (файл або DEVNULL) і stdin=DEVNULL, close_fds=True — ніколи не успадковують stdout/stderr wrapper.
+2. log(): print() захистити try/except Exception (падіння print не має валити cleanup); у main() перед виходом — захищений flush/закриття (щоб не отримувати exit 120).
+3. stop_mamay()/restore_original(): помилка netstat/powershell не має маскувати головну причину — збирати всі помилки в errors і логувати traceback (вже є), але не втрачати спробу restore.
+4. test_mamay_handoff.py: тест, що log() не падає, коли sys.stdout.write кидає OSError(22); тест, що helper повертає валідний файловий хендл у logs/ (через тимчасовий ROOT); існуючі тести далі проходять.
+
+
+## LAB_LOG.md
+Додати 1 короткий запис у кінці: що змінено і які перевірки пройшли (фактичні команди й результати).
+
+# (історія попередніх ТЗ — нижче)
+# TASK_SPEC — Mamay translator handoff (2026-12-23)
+
+## Мета
+Підключити локальний MamayLM-Gemma-3-27B-IT-v2.0-Q8_0.gguf як окремий backend перекладача, додати автоматичний handoff між поточною NemoChonk/Mistral 5 Nano на порту 10107 і Mamay, виконати запитаний прогін:
+
+pipeline.py translate --only "Step 1/*" --limit 200 --force
+
+Після завершення всіх перевірок і відновлення попередньої моделі вимкнути комп’ютер.
+
+## Контекст
+- PROJECT_GOAL.md прочитано; AGENTS.md і LAB_LOG.md у корені відсутні.
+- pipeline.py вже підтримує --config; load_config() вирішує відносні шляхи від теки конфігурації.
+- Поточний сервер: C:\basalt090, Python serve.server, port 10107, model NemoChonk-Nano-95B-A7B-Uncensored-MXFP4-MTP.basalt.
+- Process tree містить вкладені процеси (basalt.exe serve → Python serve.server → Python serve.server → basalt.exe --serve). Wrapper має знайти кореневий процес за command line/model/port і зупиняти все дерево, не лише PID, який володіє портом.
+- Mamay: C:\local_models\mamay\MamayLM-Gemma-3-27B-IT-v2.0-Q8_0.gguf (28 707 972 608 bytes).
+- Локальний llama-server: C:\Users\andri\.unsloth\llama.cpp\build\bin\Release\llama-server.exe.
+- Launcher для повернення поточної моделі: C:\basalt090\start_basalt_10107.bat.
+
+## Файли й контрак
+1. config.json: зберегти існуючий llm без змін; додати окремий mamay section із шляхами до GGUF, llama-server, launcher для restore, base_url/port, model alias, context/gpu layers/timeouts. Усі абсолютні шляхи — у конфігу, не в логіці.
+2. translate_with_mamay.py (новий): Python 3.9+ stdlib wrapper.
+   - читає config.json;
+   - створює тимчасовий config у корені проєкту з llm, заміненим на Mamay, і передає pipeline.py через --config; original config не змінюється;
+   - зупиняє process tree поточного сервера 10107;
+   - запускає Mamay через llama-server на окремому port 10108, чекає /health;
+   - робить короткий smoke-test chat/completions і перевіряє відповідь;
+   - запускає pipeline.py translate --only "Step 1/*" --limit 200 --force (дозволити параметри wrapper для повторного використання, але defaults саме ці);
+   - у finally зупиняє Mamay process tree, видаляє temp config і відновлює попередню модель через launcher; чекає health і перевіряє /v1/models;
+   - пише зрозумілий log у logs/ і повертає ненульовий код при помилці.
+3. test_mamay_handoff.py: narrow tests для temporary config, pipeline args і success/failure restoration без реального GPU.
+4. PROJECT_GOAL.md: короткий розділ про Mamay handoff; LAB_LOG.md: 3–5 рядків результату; проектна memory index за можливості.
+
+## Обмеження
+- Не змінювати оригінальні .rpy/.rpa гри; --force застосовується лише до вибраних Step 1 рядків.
+- Не запускати інші важкі GPU-скрипти.
+- Не ставити питання користувачу; найпростіший робочий варіант.
+- Не залишати тимчасові конфігурації, Mamay-процеси або незбережені background jobs після завершення.
+- Після успішного run і restore виконати Shutdown /s /t 0 (або короткий таймер) у кінці.
+
+## Перевірка
+- Python syntax/unit tests для wrapper і pipeline; за потреби PowerShell parser для launcher.
+- Живий smoke-test Mamay і фактичний requested pipeline run.
+- Після wrapper: GET http://127.0.0.1:10107/v1/models показує відновлену NemoChonk model.
+- Фінальний статус і shutdown — за результатами реальних команд, без вигаданого DONE.
+
+## Наступний вузький експеримент після живого прогону (2026-12-23)
+Живий run показав: Mamay запустився, /health + /v1/models + smoke chat OK; pipeline обробив 90/200 рядків у першому файлі, але зовнішній 2-годинний timeout перервав run. У logs/mamay_handoff.log зафіксовано pipeline exit 120 і cleanup/restore errors [Errno 22] Invalid argument; Nemo після цього фактично запустився, але залишився cmd.exe від launcher з pause. Mamay-процесу і temp config після завершення немає.
+
+За зразком D:\llm\animation\tools\gpu_handoff.ps1 додати/перевірити:
+- overall pipeline timeout у mamay.config (розумний default, наприклад 21600 s), окреме зупинення process tree pipeline при timeout; не покладатися лише на зовнішній timeout shell;
+- детальний traceback для cleanup/restore помилок, щоб не masking original failure;
+- launcher restore запускати як окремий minimized/detached process (аналог Start-Process -WindowStyle Minimized), з stdin=DEVNULL, щоб pause не залишавcmd.exe як dangling process; зберегти root-tree taskkill для старого Nemo і health/models verify;
+- narrow GPU-free tests для timeout і cleanup/restore;
+- після unit tests архітектор окремо робить короткий live smoke з --limit 2, потім лише після успіху повний requested run. Не запускати full 200 у @coder.
+
+## Наступний вузький експеримент: захист VAR-плейсхолдерів (2026-12-23)
+Повний requested run завершився з кодом 0, Mamay cleanup і restore Nemo спрацювали, але один рядок не був записаний через «втрачено або продубльовано [[VAR_0]]». Фактичний рядок: [qiu.nickname] у fall_end1.rpy. Потрібен narrow GPU-free експеримент лише для parser/protect/restore і retry логіки: відтворити цей рядок, знайти причину втрати placeholder, додати regression-тест і мінімальний фікс. Не змінювати оригінальні .rpy/.rpa, не запускати реальні сервери й full 200 у @coder. Після unit tests архітектор окремо вирішує targeted live retry без --force для вже закешованих рядків.
+
+Конкретний контракт для @coder:
+- Не послаблювати restore(): обов'язкові VAR/TAG мають залишатися строго перевіреними.
+- Додати до SYSTEM коротке правило: виводити лише [[VAR_n]]/[[TAG_n]] плейсхолдери, ніколи сирі values з vars/conditions; зберегти існуючі правила.
+- Додати сирий uk до last/podробиць помилки в translate_batch(), щоб майбутній log показував missing vs duplicated без зміни API.
+- Додати mocked ask_llm regression tests у test_pipeline.py: missing/duplicate VAR, missing/reordered conditional TAG, optional pronoun, retry missing -> correct і збереження старого/cache перекладу. Без GPU, нових залежностей і реальних серверів.
+- Запустити python -m py_compile і python -m unittest -v test_pipeline.py test_mamay_handoff.py; оновити LAB_LOG.md фактичними результатами.
