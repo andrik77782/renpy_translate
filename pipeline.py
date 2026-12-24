@@ -676,7 +676,11 @@ def ask_llm(cfg, glossary, payload):
                 content = json.load(r)["choices"][0]["message"]["content"]
             break
         except urllib.error.HTTPError as e:
-            detail = e.read().decode("utf-8", "replace")[:300]
+            body = e.read().decode("utf-8", "replace")[:4000]
+            detail = body[:300]
+            if e.code == 429 and re.search(r"per\s*day", body, re.IGNORECASE):
+                die("денна квота API вичерпана (модель %s): %s"
+                    % (llm["model"], detail[:200]))
             if e.code == 429 and rate_retries > 0:
                 rate_retries -= 1
                 headers = getattr(e, "headers", None)
@@ -754,14 +758,15 @@ def translate_batch(cfg, glossary, batch, context, retries, failures, notes=None
                 notes.pop(it.key, None)
         pending = bad
     if pending:
-        if len(pending) > 1:
+        if len(pending) > 1 and len(pending) * 2 > len(batch):
             mid = len(pending) // 2
             for half in (pending[:mid], pending[mid:]):
                 half_notes = {it.key: notes[it.key] for it in half if it.key in notes}
                 result.update(translate_batch(
                     cfg, glossary, half, context, retries, failures, notes=half_notes))
         else:
-            failures.append((pending[0], last))
+            for it in pending:
+                failures.append((it, notes.get(it.key, last)))
     return result
 
 

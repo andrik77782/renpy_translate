@@ -334,6 +334,109 @@ class Test(unittest.TestCase):
         self.assertEqual([token for _, token in tokens], ["%A", "%B", "%a", "%b"])
         self.assertEqual(P.restore(masked, source, tokens), source)
 
+    def test_translate_batch_does_not_split_small_remainder(self):
+        items = [
+            P.Item("0", "Good 0", "narrator", 0, (0, 0), ""),
+            P.Item("1", "Bad 1", "narrator", 1, (0, 0), ""),
+            P.Item("2", "Good 2", "narrator", 2, (0, 0), ""),
+        ]
+
+        def fake_ask(_cfg, _glossary, payload):
+            return {row["id"]: ("bad" if row["en"].startswith("Bad") else "ok")
+                    for row in payload["lines"]}
+
+        def fake_restore(translated, *_args):
+            if translated == "bad":
+                raise ValueError("rejected translation")
+            return translated
+
+        failures = []
+        with mock.patch.object(P, "ask_llm", side_effect=fake_ask) as ask, \
+                mock.patch.object(P, "restore", side_effect=fake_restore):
+            result = P.translate_batch({}, "", items, [], 1, failures)
+        self.assertEqual(ask.call_count, 1)
+        self.assertEqual(len(failures), 1)
+        self.assertEqual(failures[0][0].key, "1")
+        self.assertIn("rejected translation", failures[0][1])
+        self.assertEqual(set(result), {"0", "2"})
+
+    def test_translate_batch_splits_systematic_failure(self):
+        items = [
+            P.Item(str(i), ("Bad %d" % i if i < 3 else "Good %d" % i),
+                   "narrator", i, (0, 0), "")
+            for i in range(4)
+        ]
+
+        def fake_ask(_cfg, _glossary, payload):
+            return {row["id"]: ("bad" if row["en"].startswith("Bad") else "ok")
+                    for row in payload["lines"]}
+
+        def fake_restore(translated, *_args):
+            if translated == "bad":
+                raise ValueError("rejected translation")
+            return translated
+
+        failures = []
+        with mock.patch.object(P, "ask_llm", side_effect=fake_ask) as ask, \
+                mock.patch.object(P, "restore", side_effect=fake_restore):
+            result = P.translate_batch({}, "", items, [], 1, failures)
+        self.assertGreater(ask.call_count, 1)
+        self.assertEqual(len(failures), 3)
+        self.assertEqual({item.key for item, _why in failures}, {"0", "1", "2"})
+        self.assertEqual(result, {"3": "ok"})
+
+    def test_translate_batch_single_failure_does_not_recurse(self):
+        item = P.Item("0", "Bad 0", "narrator", 0, (0, 0), "")
+        failures = []
+        with mock.patch.object(P, "ask_llm", return_value={"0": "bad"}) as ask, \
+                mock.patch.object(P, "restore", side_effect=ValueError("rejected translation")):
+            result = P.translate_batch({}, "", [item], [], 1, failures)
+        self.assertEqual(ask.call_count, 1)
+        self.assertEqual(result, {})
+        self.assertEqual(len(failures), 1)
+        self.assertIn("rejected translation", failures[0][1])
+
+    def test_ask_llm_daily_quota_fails_without_sleep(self):
+        for body in ("Generate content requests per day limit exceeded",
+                     "Generate content requests PerDay limit exceeded"):
+            with self.subTest(body=body):
+                error = P.urllib.error.HTTPError(
+                    "http://local", 429, "limited", {}, io.BytesIO(body.encode("utf-8")))
+                opener = mock.Mock()
+                opener.open.side_effect = error
+                cfg = {"retries": 3, "llm": {
+                    "base_url": "http://local/v1", "model": "m", "json_schema": False,
+                    "rate_limit_retries": 3,
+                }}
+                with mock.patch.object(P.urllib.request, "build_opener", return_value=opener), \
+                        mock.patch.object(P.time, "sleep") as sleep:
+                    with self.assertRaises(SystemExit) as exc:
+                        P.ask_llm(cfg, "{}", {"lines": [{"id": "0"}]})
+                self.assertIn("денна квота API вичерпана", str(exc.exception))
+                opener.open.assert_called_once()
+                sleep.assert_not_called()
+
+    def test_ask_llm_minute_quota_keeps_retry_path(self):
+        translated = {"translations": [{"id": "0", "uk": "Привіт"}]}
+        response = json.dumps({"choices": [{"message": {"content": json.dumps(translated)}}]}).encode("utf-8")
+        error = P.urllib.error.HTTPError(
+            "http://local", 429, "limited", {},
+            io.BytesIO(b"exceeded your current quota; please retry in 30s"))
+        opener = mock.Mock()
+        opener.open.side_effect = [error, io.BytesIO(response)]
+        cfg = {"retries": 1, "llm": {
+            "base_url": "http://local/v1", "model": "m", "json_schema": False,
+            "rate_limit_retries": 1, "rate_limit_wait": 30,
+        }}
+        with mock.patch.object(P.urllib.request, "build_opener", return_value=opener), \
+                mock.patch.object(P.time, "sleep") as sleep, \
+                mock.patch.object(P, "_last_request", 0.0), \
+                contextlib.redirect_stdout(io.StringIO()):
+            result = P.ask_llm(cfg, "{}", {"lines": [{"id": "0"}]})
+        self.assertEqual(result, {"0": "Привіт"})
+        self.assertEqual(opener.open.call_count, 2)
+        sleep.assert_called_once_with(30.0)
+
     def test_ask_llm_retries_transient_http_error(self):
         translated = {"translations": [{"id": "0", "uk": "Вітаю"}]}
         response_body = json.dumps({

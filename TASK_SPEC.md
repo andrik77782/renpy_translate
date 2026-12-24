@@ -1,3 +1,27 @@
+# TASK_SPEC — 2026-12-24 (квота Gemini: fast-fail денної квоти, ощадливий split, pool-раннер по моделях)
+
+## Контекст (факти живих прогонів)
+Free Tier Gemini: **20 запитів/добу на модель** (`GenerateRequestsPerDayPerProjectPerModel-FreeTier`, limit 20; 429-тіло містить «Generate content requests per day limit exceeded» і «Please retry in 23h…»). Зараз `ask_llm` на 429 робить `rate_limit_retries` пауз по 60 с (8 хв) і лише потім `die` — це марнує час, коли квота денна. Друге: після невдалих ретраїв `translate_batch` дробить залишок навпіл аж до 1 рядка й робить до ~10 зайвих запитів на 1-3 «вперті» рядки (приклад: 120 рядків lite-моделлю → 116.8 s, 117/120, 3 невдачі — а квота лише 20/добу). Третє: щоб використати кілька моделей (у кожної свої 20 запитів/добу), потрібен раннер, який після денної квоти однієї моделі переходить до наступної. Усе GPU-free, мережа в тестах не потрібна.
+
+## Кроки
+1. `pipeline.py`, `ask_llm`: у гілці `HTTPError` читати тіло повністю (напр. до 4000 символів; `detail` для повідомлення лишити `[:300]`). Якщо `e.code == 429` і в тілі є `per day` / `PerDay` (регістронезалежно) → одразу `die("денна квота API вичерпана (модель %s): %s" % (llm["model"], detail[:200]))` — без `sleep` і без витрати `rate_limit_retries`. Хвилинні 429 (без «per day») — як зараз (Retry-After / rate_limit_wait, `rate_limit_retries`).
+2. `pipeline.py`, `translate_batch`: ощадливий split. Після циклу ретраїв, якщо лишилися `pending`:
+   - дробити навпіл ЛИШЕ коли `len(pending) > 1 and len(pending) * 2 > len(batch)` (систематична відмова: більше половини батчу);
+   - інакше — не дробити, а записати в `failures` КОЖЕН рядок із `pending` з його `notes.get(it.key, last)` (причина останньої відмови).
+   Наявні тести, що очікують split, оновити/додати: batch 3 з 1 невдалим → БЕЗ рекурсії, 1 failure; batch 4 з 3 невдалими → split; batch 1 → failure без рекурсії.
+3. Новий файл `translate_gemini_pool.py` (stdlib, укр. повідомлення, без мережі в тестах):
+   - CLI: `python translate_gemini_pool.py --config <pool-config.json> translate --only "<glob>" [--limit N] [--force]`. Інші аргументи після `translate` передаються в `pipeline.py translate` як є (окрім `--config`).
+   - Конфіг: звичайний config.json + секція `gemini_pool`: `{"models": ["gemini-3.5-flash-lite", "gemini-flash-lite-latest", ...]}`; опційно `batch_size`, `min_interval_seconds`, `rate_limit_wait`, `rate_limit_retries`, `temperature`, `extra_body`, `timeout` — накладаються на `llm` базового конфіга; `llm.base_url` і `llm.api_key` беруться з базового (якщо в `llm` немає `api_key`, а в корені конфіга є `api_key` — використати його і покласти в `llm.api_key`).
+   - Для кожної моделі зі списку: тимчасовий конфіг `.mamay-config-pool-<pid>-<idx>.json` у теці базового конфіга (gitignored `/.mamay-config-*.json`), `llm.model = <model>`; запуск `subprocess.run([sys.executable, "pipeline.py", "translate", "--config", tmp, ...решти аргументів], capture_output=True, text=True, encoding="utf-8", errors="replace")`; лог виводу в `logs/gemini_pool.log` (дописувати) + короткий рядок у stdout на модель (`модель: exit code, останній рядок`).
+   - Після кожного запуску: якщо exit code 0 → усі рядки перекладено, вихід 0; якщо у виводі «денна квота API вичерпана» → наступна модель; інший exit code → записати помилку, перейти до наступної моделі; якщо моделі скінчилися → exit 2 з переліком причин. Тимчасовий конфіг видаляти у `finally`.
+   - `--limit`: якщо задано, після кожного успішного запуску перевіряти, скільки ще лишилося (можна `pipeline.py scan --only ...` або не ускладнювати: передавати `--limit` у кожен запуск і просто продовжувати, поки не exit 0) — обери найпростіший коректний варіант і опиши його в звіті.
+4. `test_pipeline.py` + новий `test_gemini_pool.py` (GPU-free, без мережі/реальних процесів — мокати `subprocess.run`):
+   - 429 із тілом «…Generate content requests per day limit exceeded…» → `SystemExit` з повідомленням «денна квота» і БЕЗ виклику `time.sleep`; 429 із тілом «…exceeded your current quota … retry in 30s» без «per day» → старий шлях (sleep + повтор);
+   - split-політика: 3/1 → без рекурсії + 1 failure; 4/3 → split; 1/1 → failure;
+   - pool: temp config містить обрану модель і успадковує `api_key` з кореня; на «денна квота» для першої моделі викликається друга; при exit 0 першої — друга не викликається; temp-файли прибрані; при всіх невдачах exit 2.
+   Наявні 83 тести не ламати.
+5. Перевірки: `python -m py_compile pipeline.py translate_gemini_pool.py test_pipeline.py test_gemini_pool.py`; `python -m unittest test_pipeline.py test_gemini_pool.py test_mamay_handoff.py` — усі OK; `python pipeline.py validate` — без змін (1 помилка `fall_end1.rpy:13`). `README.md` не чіпати (архітектор оновить пізніше).
+6. `LAB_LOG.md`: 1 короткий запис. Мережу/живі сервери не чіпати; `config*.json` і `.rpy` не змінювати; git commit/push не робити; `TASK_SPEC.md` не чіпати.
 # TASK_SPEC — 2026-12-24 (ретрай зі зворотним зв'язком: note + авто-схлопування {ukg=X|X|X} + дрібний cleanup)
 
 ## Контекст (живий прогін Gemini 3.5-flash, 30 рядків)
