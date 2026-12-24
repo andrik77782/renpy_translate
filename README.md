@@ -17,6 +17,14 @@
 `all` = extract, templates, translate, build.
 `--only "step1*"` перекладає вибрані файли.
 
+## Mamay handoff
+`translate_with_mamay.py` — wrapper для перекладу через окремий Mamay backend. Він зупиняє попередній Nemo-сервер, запускає Mamay, виконує health/models/smoke-перевірки й передає `pipeline.py` тимчасовий `--config`; у `finally` видаляє тимчасовий config, зупиняє Mamay і автоматично відновлює попередню модель.
+
+Типова команда:
+    & $py translate_with_mamay.py translate --only "Step 1/*" --limit 200
+
+Backend налаштовується окремим розділом `mamay` у `config.json` (зокрема `gguf`, `llama_server`, `restore_launcher`, `base_url`, `port`, `context`, `gpu_layers`, `pipeline_timeout` і `min_tokens_per_second`); розділ `llm` не змінюється. Guardrails включають VRAM preflight, перевірки fit-попереджень і швидкості генерації, а також поріг `mamay.min_tokens_per_second`. Логи записуються в `logs/mamay_handoff.log` та `logs/mamay_server.log`.
+
 ## Що варто знати
 - Ручні правки в .rpy не перезаписуються. `--force` дозволений лише з `--only` і замінює переклади лише у вибраних файлах.
 - `replaceable` задає імена змінних у квадратних дужках, які модель може опустити та граматично перебудувати.

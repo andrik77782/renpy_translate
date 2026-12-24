@@ -27,7 +27,7 @@ def load_config(path):
 
 def write_atomic(path, text):
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
+    tmp = path.with_name("%s.%d.%d.tmp" % (path.name, os.getpid(), time.time_ns()))
     with open(tmp, "w", encoding="utf-8", newline="") as f:
         f.write(text)
         f.flush()
@@ -38,6 +38,10 @@ def write_atomic(path, text):
             break
         except PermissionError:
             if attempt == 4:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
                 raise
             time.sleep(0.2)
 
@@ -295,7 +299,7 @@ def parse(text):
     items, block, comments, count, old = [], None, [], 0, None
     for no, line in enumerate(lines):
         stripped = line.strip()
-        head = re.match(r"translate\s+%s\s+(\w+)\s*:" % LANG, line)
+        head = re.match(r"^\s*translate\s+%s\s+(\w+)(?:\s+[^:]*)?:" % LANG, line)
         if head:
             block, comments, count, old = head.group(1), [], 0, None
             continue
@@ -443,14 +447,15 @@ def restore(translated, source, tokens, cfg=None):
 def load_cache(path):
     cache = {}
     if path.exists():
-        for line in path.read_text(encoding="utf-8").splitlines():
+        for raw_line in path.read_bytes().splitlines():
             try:
-                row = json.loads(line)
-                if (isinstance(row.get("fp"), str) and isinstance(row.get("key"), str)
-                        and isinstance(row.get("uk"), str)):
-                    cache[(row["fp"], row["key"])] = row["uk"]
-            except (ValueError, KeyError):
-                pass  # line cut off by a crash
+                row = json.loads(raw_line.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                continue  # invalid UTF-8 or a line cut off by a crash
+            if not isinstance(row, dict):
+                continue
+            if all(isinstance(row.get(field), str) for field in ("fp", "key", "uk")):
+                cache[(row["fp"], row["key"])] = row["uk"]
     return cache
 
 
@@ -632,6 +637,8 @@ def tl_files(cfg, only=None):
 
 
 def cmd_translate(cfg, args):
+    if args.limit is not None and args.limit < 0:
+        die("--limit має бути >= 0")
     retries = cfg.get("retries", 3)
     if type(retries) is not int or retries < 1:
         die("retries має бути цілим числом не менше 1")
@@ -639,7 +646,7 @@ def cmd_translate(cfg, args):
     glossary = read_text(cfg["glossary"]) if cfg["glossary"].exists() else "{}"
     json.loads(glossary)  # fail early on a typo
     size = cfg.get("batch_size", 20)
-    budget = args.limit if args.limit else float("inf")
+    budget = float(args.limit) if args.limit is not None else float("inf")
     failures, files = [], list(tl_files(cfg, args.only))
     for path, rel in files:
         if budget <= 0:
@@ -778,7 +785,7 @@ def check_files(cfg):
     errors, empty = [], 0
     for path, rel in tl_files(cfg):
         for it in parse(read_text(path))[1]:
-            if it.current == "":
+            if it.current == "" or (it.current == it.source and translatable(it.source)):
                 empty += 1
                 continue
             errors.extend("%s:%d: %s" % (rel, it.line + 1, error)

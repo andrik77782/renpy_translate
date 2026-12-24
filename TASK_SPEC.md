@@ -1,3 +1,23 @@
+# TASK_SPEC — 2026-12-24 (аудит після push 6864f95)
+
+## Вузьке ТЗ: дрібні дефекти надійності pipeline + документація
+
+Контекст: аудит виявив реальні дефекти в pipeline.py, застарілий gen_templates.py з хардкодом D:/ шляхів і відсутність опису translate_with_mamay.py у README. Живі LLM/GPU/Ren'Py запуски НЕ виконувати. config.json і оriginal .rpy/.rpa не чіпати.
+
+1. pipeline.py `cmd_translate`: `--limit 0` зараз перетворюється на безліміт (`args.limit if args.limit else inf`). Зробити `budget = float(args.limit) if args.limit is not None else float("inf")`; якщо `args.limit is not None and args.limit < 0` — `die("--limit має бути >= 0")`. Додати тест: `cmd_translate` з limit=0 на тимчасовому tl-файлі з 1 рядком не викликає ask_llm і не змінює файл.
+2. pipeline.py `load_cache`: читати файл як байти, кожен рядок декодувати окремо з `errors`-перевіркою; пропускати рядки, що не декодуються UTF-8, не є JSON-об'єктом (напр. `null`, `[]`, `123`) або не мають рядкових fp/key/uk. Не падати на битому кеші. Додати тест: файл із [невалідний UTF-8 байт у рядку, `null`, валідний запис] → повертається лише валідний запис.
+3. pipeline.py `write_atomic`: фіксований `<file>.tmp` замінити на унікальний у тій самій теці (напр. `"%s.%d.%d.tmp" % (path.name, os.getpid(), time.time_ns())`); після вичерпання 5 спроб PermissionError — best-effort `os.unlink(tmp)` і raise. Наявний `test_write_atomic_retries_permission_error` має далі проходити (можна доповнити перевіркою, що ім'я tmp унікальне/без залишків).
+4. pipeline.py `parse`: заголовок `translate ukrainian style default:` не розпізнається поточним regex `translate\s+%s\s+(\w+)\s*:`, тому block лишається попереднім. Змінити на `r"^\s*translate\s+%s\s+(\w+)(?:\s+[^:]*)?:" % LANG` (тоді block=`style` і наявний фільтр `block in ("python", "style")` його ігнорує). Додати regression-тест: діалоговий блок, далі style-блок із `font "x.ttf"`, далі strings-блок → parse не створює зайвих Item із style-блоку і не губить strings.
+5. pipeline.py `check_files`: рядок, який залишився ідентичним оригіналу і є `translatable(it.source)` (напр. модель повернула англійське "Okay"), зараз не вважається ні порожнім, ні помилкою → проходить у збірку без `--allow-partial`. Рахувати його в `empty` поряд із `current == ""` ( `line_errors` не змінювати). Додати тест.
+6. Видалити `gen_templates.py` (застарілий генератор із хардкодом `D:/llm/renpy_translate/...`, конфліктує з офіційним `pipeline.py templates`). Перевірити, що на нього ніде немає посилань у коді/README.
+7. README.md: додати короткий розділ про `translate_with_mamay.py` — призначення, типовий запуск `& $py translate_with_mamay.py translate --only "Step 1/*" --limit 200`, ключі `mamay` у config, guardrails (VRAM preflight, fit/speed перевірки, min_tokens_per_second), temp config і автоматичний restore, логи `logs/mamay_handoff.log` та `logs/mamay_server.log`. Прибрати згадку про gen_templates.py, якщо є.
+8. LAB_LOG.md: додати 1 короткий запис у кінці (що змінено, які команди/тести пройшли фактично).
+
+Перевірка (обов'язково, system Python):
+- `python -m py_compile pipeline.py test_pipeline.py test_mamay_handoff.py`
+- `python -m unittest -v test_pipeline.py` і `python -m unittest -v test_mamay_handoff.py` — всі тести OK
+- `git status --short` — показати; НЕ робити git commit/push і не запускати живі LLM/Ren'Py/GPU.
+
 # TASK_SPEC — 2026-12-23 (Git commit cleanup)
 
 ## Вузьке ТЗ: усунути warnings першого коміту

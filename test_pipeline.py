@@ -492,6 +492,88 @@ class Test(unittest.TestCase):
             errors, _ = check("Ти {ukg=лише|}…")
             self.assertTrue(any("некоректний {ukg=" in e for e in errors), errors)
 
+    def test_translate_limit_zero_does_not_call_llm_or_rewrite_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            tl = root / "game/tl/ukrainian"
+            tl.mkdir(parents=True)
+            path = tl / "script.rpy"
+            original = (
+                'translate ukrainian start:\n\n'
+                '    # e "Hello"\n'
+                '    e ""\n'
+            )
+            path.write_text(original, encoding="utf-8")
+            cfg = {
+                "workspace": root,
+                "cache": root / "cache.jsonl",
+                "glossary": root / "glossary.json",
+                "llm": {"base_url": "http://localhost/v1", "model": "m"},
+            }
+            args = type("Args", (), {"limit": 0, "only": None, "force": False})()
+            with mock.patch.object(P, "ask_llm") as ask:
+                P.cmd_translate(cfg, args)
+            ask.assert_not_called()
+            self.assertEqual(path.read_text(encoding="utf-8"), original)
+
+    def test_translate_rejects_negative_limit(self):
+        args = type("Args", (), {"limit": -1})()
+        with self.assertRaisesRegex(SystemExit, "--limit має бути >= 0"):
+            P.cmd_translate({}, args)
+
+    def test_load_cache_skips_invalid_rows(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "cache.jsonl"
+            valid = json.dumps(
+                {"fp": "fp", "key": "key", "uk": "Привіт"}, ensure_ascii=False
+            ).encode("utf-8")
+            path.write_bytes(
+                b'{"fp":"bad","key":"bad","uk":"' + bytes([0xFF]) + b'"}\n'
+                + b"null\n[]\n123\n" + valid + b"\n"
+            )
+            self.assertEqual(P.load_cache(path), {("fp", "key"): "Привіт"})
+
+    def test_write_atomic_cleans_temp_after_permission_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            target = Path(d) / "output.txt"
+            with mock.patch.object(P.os, "replace", side_effect=PermissionError("busy")), \
+                    mock.patch.object(P.time, "sleep"):
+                with self.assertRaises(PermissionError):
+                    P.write_atomic(target, "complete")
+            self.assertFalse(target.exists())
+            self.assertEqual(list(Path(d).glob("*.tmp")), [])
+
+    def test_parse_style_header_with_optional_name(self):
+        text = (
+            'translate ukrainian start:\n'
+            '    # e "Hello"\n'
+            '    e ""\n\n'
+            'translate ukrainian style default:\n'
+            '    # e "Should not become an item"\n'
+            '    font "x.ttf"\n\n'
+            'translate ukrainian strings:\n'
+            '    old "Start"\n'
+            '    new ""\n'
+        )
+        items = P.parse(text)[1]
+        self.assertEqual([item.source for item in items], ["Hello", "Start"])
+        self.assertEqual([item.key.split(":")[0] for item in items], ["start", "strings"])
+
+    def test_check_files_counts_unchanged_translatable_as_empty(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            tl = root / "game/tl/ukrainian"
+            tl.mkdir(parents=True)
+            (tl / "script.rpy").write_text(
+                'translate ukrainian start:\n\n'
+                '    # e "Okay"\n'
+                '    e "Okay"\n',
+                encoding="utf-8",
+            )
+            errors, empty = P.check_files({"workspace": root})
+            self.assertEqual(errors, [])
+            self.assertEqual(empty, 1)
+
     def test_all(self):
         srv = HTTPServer(("127.0.0.1", 0), LLM)
         server_thread = threading.Thread(target=srv.serve_forever, daemon=True)
