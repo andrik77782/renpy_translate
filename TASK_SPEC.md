@@ -1,3 +1,26 @@
+# TASK_SPEC — 2026-12-25 (Gemma 4 current launcher: low-context smoke)
+
+## Контекст
+Після другого живого батча launcher externally змінено на Gemma 4 31B Heretic v2 з --max-context 65465. Запуск дав 503: KV потребує 5270 MiB при 0 MiB доступних. Nemo відновлено, production code/config не змінювалися.
+
+## Експеримент архітектора
+1. Зупинити лише ідентифіковані дерева Nemo 10107 і Gemma 10109; Mamay 10108 не чіпати.
+2. Запустити C:\basalt090\bin\basalt.exe напряму з поточним model path C:\local_models\gemma4-un\Gemma-4-31B-it-Heretic-v2-NVFP4-F8.basalt, alias gemma4-un, --kv fp8, --grammar, --host 127.0.0.1, --port 10109, але тимчасово --max-context 8192.
+3. Дочекатися health/models, виконати один малий chat smoke і лише за успіху запустити pipeline.py translate --config .mamay-config-gemma-live.json --only "Step 1/prologue5b.rpy" --limit 100 без --force.
+4. Після translate виконати validate і scan; у finally завжди зупинити Gemma, відновити Nemo 10107 і перевірити health.
+5. Не редагувати проектні code/config/.rpy/cache вручну; результати зафіксувати в LAB_LOG.md через наступне @coder-завдання.
+# TASK_SPEC — 2026-12-25 (Gemma 4: другий живий батч після regression-тестів)
+
+## Підстава
+GPU-free regression завершено: 96 тестів OK, commit 70c5d95. Попередній живий Gemma-100 дав 96 успішних рядків і 4 відхилення; production-код не потребує змін.
+
+## Експеримент архітектора
+1. Зупинити лише ідентифіковані дерева Nemo 10107 і Gemma 10109; Mamay 10108 не чіпати.
+2. Запустити C:\basalt090\start_basalt_10109.bat і дочекатися health/models Gemma.
+3. Без --force виконати: python pipeline.py translate --config .mamay-config-gemma-live.json --only "Step 1/prologue5b.rpy" --limit 100.
+4. Після translate виконати validate і scan --only "Step 1/prologue5b.rpy".
+5. У finally завжди зупинити лише Gemma, відновити Nemo 10107 і перевірити health/models; health Gemma також включити в try/finally.
+6. Не редагувати production code/config/.rpy/cache вручну; результати зафіксувати в LAB_LOG.md через наступне @coder-завдання.
 # TASK_SPEC — 2026-12-25 (GPU-free regression для 4 рядків Gemma 100)
 
 ## Контекст
