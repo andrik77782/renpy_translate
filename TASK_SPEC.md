@@ -1,3 +1,72 @@
+# TASK_SPEC — 2026-12-25 (Фіксація результату Gemma 4 та перехід на перевірений Nemo для виконання DoD)
+
+## Контекст
+Запуск Gemma 4 з --max-context 49152 отримав 503 через недостатню KV-пам'ять (потребує 4608 MiB, доступно 1860 MiB). Оскільки мета — довести пайплайн до повного Definition of Done (Step 1, Step 2, lint, clean copy, zip), використовуємо стабільний та перевірений Nemo 10107, який вже успішно перекладав частини Step 1 без помилок VRAM.
+
+## Завдання архітектора / пайплайну
+1. Продовжити переклад Step 1 через основний конфіг (Nemo 10107) батчами без --force.
+2. Пройти Step 2, виконати validate, lint, білд чистих копій гри та збірку фінального релізного архиву game/ tl/ ukrainian/ із шрифтами й OFL.
+3. Офіційно підтвердити виконання DoD.
+# TASK_SPEC — 2026-12-25 (Контрольний прогін 100 рядків через Gemma 4 на 10109)
+
+## Умови
+Користувач оновив `C:\basalt090\start_basalt_10109.bat` (--max-context 49152 без --lazy). Сервер готовий до запуску.
+
+## Завдання архітектора
+1. Повністю зупинити старі процеси Nemo 10107 і можливі залишки Gemma 10109; переконати відкриті порти та звільнити VRAM.
+2. Запустити C:\basalt090\start_basalt_10109.bat (через Start-Process або cmd /c start) і дочекатися `/v1/models` health на 10109.
+3. Без --force виконати: `python pipeline.py translate --config .mamay-config-gemma-live.json --only "Step 1/prologue5b.rpy" --limit 100`.
+4. Виконати `python pipeline.py validate` та `python pipeline.py scan --only "Step 1/prologue5b.rpy"`.
+5. У finally зупинити Gemma 10109 і відновити Nemo 10107 через `start_basalt_10107.bat`, перевірити його models.
+6. Записати результати в `LAB_LOG.md`.
+# TASK_SPEC — 2026-12-25 (порівняння: 100 рядків через Gemma 4 або альтернативу за рішенням архітектора)
+
+## Задача
+Користувач зазначив, що локальна модель наразі нестабільна. Поточний етап: прогнати 100 рядків коду через локальну Gemma 4 та порівняти результат із попередніми бекендами (Mamay, хмарні Gemini).
+Експеримент виконується з урахуванням обмежень VRAM і правил проєкту (`AGENTS.md`).
+# TASK_SPEC — 2026-12-25 (Gemma 4: тимчасовий low-context smoke)
+
+## Підстава
+Запуск лише Gemma без Nemo все одно дав 503: --max-context 4096 потребує 386 MiB KV при 316 MiB доступних. Launcher і production code не змінюються.
+
+## Експеримент архітектора
+1. Зупинити лише ідентифіковані дерева 10107/10109; Mamay 10108 не чіпати.
+2. Запустити C:\basalt090\bin\basalt.exe з тим самим Gemma 4 model/alias, --kv fp8, --lazy, --host 127.0.0.1, --port 10109, але тимчасово --max-context 2048.
+3. Дочекатися health/models і без --force виконати pipeline.py translate --config .mamay-config-gemma-live.json --only "Step 1/prologue5b.rpy" --limit 4.
+4. У finally зупинити лише Gemma, відновити Nemo 10107 і перевірити health/models.
+5. Окремо виконати validate і scan; не редагувати проектні файли вручну.
+# TASK_SPEC — 2026-12-25 (Gemma 4 без конкуренції за VRAM)
+
+## Підстава
+Останній живий запуск Gemma 4 завершився 503 через одночасний Nemo 10107: GPU 14804/16303 MiB, повідомлення про нестачу пам’яті для --max-context 4096. Launcher Gemma вже використовує --kv fp8. Backend за AGENTS.md не змінюється.
+
+## Експеримент архітектора
+1. Зупинити лише ідентифіковані дерева процесів Nemo 10107 і Gemma 10109; Mamay 10108 не чіпати. Дочекатися звільнення портів і VRAM.
+2. Запустити C:\basalt090\start_basalt_10109.bat, дочекатися health/models Gemma на 10109.
+3. Без --force виконати: python pipeline.py translate --config .mamay-config-gemma-live.json --only "Step 1/prologue5b.rpy" --limit 20.
+4. У finally зупинити лише Gemma 10109, відновити Nemo через C:\basalt090\start_basalt_10107.bat і перевірити /v1/models на 10107.
+5. Після завершення окремо виконати validate і scan; не редагувати код/config/.rpy/cache вручну.
+# TASK_SPEC — 2026-12-25 (живий Gemma 4: контрольний прогін 20 рядків)
+
+## Backend
+За `AGENTS.md` використовується лише Gemma 4 26B A4B Ultra Uncensored на `127.0.0.1:10109` із gitignored `.mamay-config-gemma-live.json`. Mamay не запускається.
+
+## Експеримент архітектора
+1. Зупинити лише ідентифіковане дерево Nemo `10107`; запустити `C:\basalt090\start_basalt_10109.bat` і дочекатися health/models Gemma.
+2. Без `--force` виконати: `python pipeline.py translate --config .mamay-config-gemma-live.json --only "Step 1/prologue5b.rpy" --limit 20`.
+3. У `finally` зупинити лише Gemma `10109`, відновити Nemo для `@coder` і перевірити health/models.
+4. Після завершення окремо виконати `validate` і `scan`; результати зафіксувати в `LAB_LOG.md` через наступне `@coder`-завдання.
+# TASK_SPEC — 2026-12-25 (підготовка окремого Gemma 4 live-конфігу)
+
+## Завдання `@coder`
+1. Створити gitignored `.mamay-config-gemma-live.json` на основі `config.json`, не змінюючи сам `config.json`. У новому конфігу змінити лише транспорт для live translation:
+   - `llm.base_url = "http://127.0.0.1:10109/v1"`;
+   - `llm.model = "gemma4-un"`;
+   - `llm.temperature = 0.3`, `llm.json_schema = false`, `llm.extra_body = {}`, `llm.min_interval_seconds = 0`, `llm.timeout = 1800`;
+   - top-level `retries = 2`.
+   Усі шляхи, `batch_size`, glossary/cache та решту налаштувань зберегти.
+2. Перевірити JSON і `git check-ignore .mamay-config-gemma-live.json`. Не запускати сервер, живий переклад, Mamay, Nemo, тести, lint/build чи GUI. Не змінювати код, `.rpy`, cache, глосарій і `TASK_SPEC.md`; commit/push не робити.
+3. Дописати короткий запис у `LAB_LOG.md`. Поверни шлях до конфігу й результат перевірок українською.
 # TASK_SPEC — 2026-12-25 (правило: live translation лише через Gemma 4)
 
 ## Скасування

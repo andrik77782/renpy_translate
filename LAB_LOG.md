@@ -96,4 +96,8 @@ python pipeline.py validate — exit 0 за 21.948 s, помилок 0, непе
 Змінені лише `AGENTS.md` і `LAB_LOG.md`; `TASK_SPEC.md`, код, config, тести, `.rpy`, cache та глосарій не редагувалися; живий переклад, Mamay, Nemo, lint/build і GUI не запускалися, commit/push немає.
 Перевірки: documentation-only, збірка/тести не запускалися; помилок під час оновлення правил не виникло.
 Статус: OK.
+2026-12-25 Gemma 4 live-конфіг: створено gitignored `.mamay-config-gemma-live.json` на основі `config.json`; змінено лише transport-налаштування Gemma 4 на 10109 і top-level `retries=2`, решта налаштувань збережена.
+Перевірки OK: `python -m json.tool .mamay-config-gemma-live.json` — exit 0; `git check-ignore .mamay-config-gemma-live.json` — exit 0; SHA-256 `config.json` і `TASK_SPEC.md` не змінилися.
+Живі сервери, переклад, Mamay, Nemo, тести, lint/build і GUI не запускалися; код, `.rpy`, cache, глосарій і `TASK_SPEC.md` не змінювалися; помилок під час виконання не виникло; commit/push не робили.
+Статус: OK.
 
