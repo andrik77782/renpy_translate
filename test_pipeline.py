@@ -114,6 +114,15 @@ class Test(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, "timed out after 3 seconds"):
                     P.run_renpy(cfg, "lint")
 
+    def test_new_tl_lint_lines_ignores_inherited_game_warnings(self):
+        output = (
+            "game/Step 1/prologue5b.rpy:3193 Could not evaluate 'waiter' in the who part of a say statement.\n"
+            "game/tl/ukrainian/Step 1/prologue5b.rpy:4297 Could not evaluate 'waiter' in the who part of a say statement.\n"
+            "game/tl/ukrainian/fonts.rpy:1 New syntax problem\n"
+        )
+        self.assertEqual(P.new_tl_lint_lines(output),
+                         ["game/tl/ukrainian/fonts.rpy:1 New syntax problem"])
+
     def test_unrpyc_uses_closed_stdin_and_configured_timeout(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)

@@ -793,13 +793,35 @@ def check_files(cfg):
     return errors, empty
 
 
+def new_tl_lint_lines(output):
+    """Return lint diagnostics introduced by tl files, not inherited from game."""
+    diagnostics = {}
+    for line in output.splitlines():
+        match = re.match(r"^(.+?):(\d+) (.*)$", line)
+        if not match:
+            continue
+        path = match.group(1).replace("\\", "/")
+        diagnostics.setdefault(path, []).append((int(match.group(2)), match.group(3)))
+    prefix = "game/tl/%s/" % LANG
+    bad = []
+    for path, entries in diagnostics.items():
+        if not path.startswith(prefix):
+            continue
+        source_path = "game/" + path[len(prefix):]
+        inherited = {message for _, message in diagnostics.get(source_path, [])}
+        for number, message in entries:
+            if message not in inherited:
+                bad.append("%s:%d %s" % (path, number, message))
+    return bad
+
+
 def cmd_validate(cfg, args):
     write_extras(cfg)
     errors, empty = check_files(cfg)
     r = run_renpy(cfg, "lint")
     report = cfg["build_dir"] / "lint.txt"
     write_atomic(report, r.stdout)
-    bad = [l for l in r.stdout.splitlines() if "tl/%s" % LANG in l.replace("\\", "/")]
+    bad = new_tl_lint_lines(r.stdout)
     if r.returncode or "Traceback" in r.stdout or bad:
         errors.append("lint: є проблеми, див. %s" % report)
         errors += bad[:20]

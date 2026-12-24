@@ -1,3 +1,22 @@
+# TASK_SPEC — 2026-12-24 (GPU-free validate/lint/build + чиста тестова копія гри)
+
+## Мета
+Перевірити Етап 5–6 (fonts/init_lang/uk_gender + Ren'Py SDK lint + build) на реальних даних і підготувати чисту тестову копію гри для фінального візуального тесту. LLM/GPU не запускати, повний переклад не робити. Оригінальну Steam-гру (`C:/Program Files (x86)/Steam/steamapps/common/Our Life Now & Forever`) НЕ змінювати.
+
+## Кроки
+1. Створити чисту копію гри (без tl/ukrainian) у `D:/llm/renpy_test_game` (якщо теки вже немає — `robocopy "C:\Program Files (x86)\Steam\steamapps\common\Our Life Now & Forever" "D:\llm\renpy_test_game" /E /NFL /NDL /NJH /NJS /NP` або Copy-Item -Recurse; 2245 файлів, ~1.43 GiB). Переконатися, що `D:/llm/renpy_test_game/game/archive.rpa` існує, а `D:/llm/renpy_test_game/game/tl/ukrainian` НЕ існує (якщо існує — видалити перед тестом). Копія мусить бути ПОЗА репозиторієм.
+2. У локальному `config.json` (gitignored) встановити `"test_game_dir": "D:/llm/renpy_test_game"`. Решту полів, зокрема `llm` і `mamay`, не змінювати.
+3. Виконати `python pipeline.py validate` (system Python, cwd = D:\llm\renpy_translate). Це `write_extras` + `check_files` + Ren'Py SDK `lint`; очікування: `validate: помилок 0, неперекладених рядків 48940` (або фактичне число), exit 0. Зберегти фактичний вивід. `build/lint.txt` переглянути на рядки з `tl/ukrainian` або `Traceback`.
+   - Якщо lint впав через згенеровані нами `fonts.rpy` / `uk_gender.rpy` / `init_lang.rpy` — виправити МІНІМАЛЬНО в `pipeline.py` (`write_extras`/`gender_rpy`) і повторити `validate`; додати/оновити unit-тест за потреби.
+   - Якщо проблеми в файлах самої гри (не `tl/ukrainian`) — НЕ виправляти гру, лише зафіксувати точні рядки lint у звіті.
+4. Виконати `python pipeline.py build --allow-partial` (без `--force`). Очікування: `build: ...build\ukrainian_patch.zip`, exit 0. Перевірити zip-архів: усі записи починаються з `game/tl/ukrainian/`; присутні `fonts.rpy`, `init_lang.rpy`, `uk_gender.rpy`, `fonts/Montserrat-Regular.ttf`, `fonts/Montserrat-Bold.ttf`, `fonts/Montserrat-Italic.ttf`, `fonts/Montserrat-BoldItalic.ttf`, `fonts/OFL.txt`; немає `.rpyc`, `.tmp`, `.bak`, `config.json`; кількість `.rpy` файлів відповідає `workspace/game/tl/ukrainian`. Навести фактичний список/зведення.
+5. Перевірити, що build скопіював патч у тестову копію: `D:/llm/renpy_test_game/game/tl/ukrainian/` містить ті самі файли (включно з `fonts/`), а `D:/llm/renpy_test_game/game/tl/ukrainian/fonts/OFL.txt` існує.
+6. Лінт тестової копії (не обов'язково, якщо п.3 вже чистий): `& <sdk>\lib\py3-windows-x86_64\python.exe <sdk_dir>\renpy.py D:/llm/renpy_test_game lint`; зафіксувати exit code і рядки з `tl/ukrainian` (якщо є). Не запускати GUI-гру.
+7. LAB_LOG.md: 1 короткий запис у кінці (що зроблено, фактичні числа: errors/empty, кількість записів zip, exit codes). Якщо `pipeline.py`/`test_pipeline.py` змінювалися — запустити `python -m py_compile pipeline.py test_pipeline.py` і `python -m unittest test_pipeline.py test_mamay_handoff.py`.
+8. Не робити git commit/push. Не запускати LLM/GPU, не запускати `translate`, не чіпати оригінальну Steam-гру.
+
+Звіт: фактичні результати кожного кроку (exit code, вивід validate/build, склад zip, стан тестової копії, `git status --short`).
+
 # TASK_SPEC — 2026-12-24 (аудит після push 6864f95)
 
 ## Вузьке ТЗ: дрібні дефекти надійності pipeline + документація
