@@ -747,5 +747,125 @@ class Test(unittest.TestCase):
             self.assertEqual((tl / "script.rpy").read_text(encoding="utf-8").count('"UK '), 3)
 
 
+    def test_ask_llm_rate_limit_retries(self):
+        translated = {"translations": [{"id": "0", "uk": "Привіт"}]}
+        response = json.dumps({"choices": [{"message": {"content": json.dumps(translated)}}]}).encode("utf-8")
+
+        def rate_limited():
+            return P.urllib.error.HTTPError(
+                "http://local", 429, "limited", {"Retry-After": "1"}, io.BytesIO(b"limited"))
+
+        opener = mock.Mock()
+        opener.open.side_effect = [rate_limited(), rate_limited(), io.BytesIO(response)]
+        cfg = {"retries": 1, "llm": {"base_url": "http://local/v1", "model": "m",
+                                     "json_schema": False}}
+        with mock.patch.object(P.urllib.request, "build_opener", return_value=opener), \
+                mock.patch.object(P.time, "sleep") as sleep, \
+                mock.patch.object(P, "_last_request", 0.0), \
+                contextlib.redirect_stdout(io.StringIO()):
+            result = P.ask_llm(cfg, "{}", {"lines": [{"id": "0"}]})
+        self.assertEqual(result, {"0": "Привіт"})
+        self.assertEqual(opener.open.call_count, 3)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1.0, 1.0])
+
+    def test_ask_llm_rate_limit_retries_exhausted(self):
+        def rate_limited():
+            return P.urllib.error.HTTPError(
+                "http://local", 429, "limited", {"Retry-After": "1"}, io.BytesIO(b"limited"))
+
+        opener = mock.Mock()
+        opener.open.side_effect = [rate_limited(), rate_limited()]
+        cfg = {"retries": 1, "llm": {"base_url": "http://local/v1", "model": "m",
+                                     "json_schema": False, "rate_limit_retries": 1}}
+        with mock.patch.object(P.urllib.request, "build_opener", return_value=opener), \
+                mock.patch.object(P.time, "sleep") as sleep, \
+                mock.patch.object(P, "_last_request", 0.0), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                P.ask_llm(cfg, "{}", {"lines": [{"id": "0"}]})
+        self.assertEqual(opener.open.call_count, 2)
+        sleep.assert_called_once_with(1.0)
+
+    def test_ask_llm_api_key_env(self):
+        translated = {"translations": [{"id": "0", "uk": "Привіт"}]}
+        response = json.dumps({"choices": [{"message": {"content": json.dumps(translated)}}]}).encode("utf-8")
+        opener = mock.Mock()
+        opener.open.return_value = io.BytesIO(response)
+        cfg = {"retries": 1, "llm": {"base_url": "http://local/v1", "model": "m",
+                                     "json_schema": False, "api_key_env": "RENPY_TEST_API_KEY"}}
+        with mock.patch.object(P.urllib.request, "build_opener", return_value=opener), \
+                mock.patch.dict(P.os.environ, {"RENPY_TEST_API_KEY": "  secret  "}), \
+                mock.patch.object(P, "_last_request", 0.0):
+            P.ask_llm(cfg, "{}", {"lines": [{"id": "0"}]})
+        request = opener.open.call_args.args[0]
+        self.assertEqual(request.get_header("Authorization"), "Bearer secret")
+
+        for value in ("", None):
+            with self.subTest(value=value):
+                empty_opener = mock.Mock()
+                env = {} if value is None else {"RENPY_TEST_API_KEY": value}
+                with mock.patch.object(P.urllib.request, "build_opener", return_value=empty_opener), \
+                        mock.patch.dict(P.os.environ, env, clear=True):
+                    with self.assertRaisesRegex(SystemExit, "RENPY_TEST_API_KEY"):
+                        P.ask_llm(cfg, "{}", {"lines": [{"id": "0"}]})
+                empty_opener.open.assert_not_called()
+
+    def test_ask_llm_min_interval_seconds(self):
+        translated = {"translations": [{"id": "0", "uk": "Привіт"}]}
+        response = json.dumps({"choices": [{"message": {"content": json.dumps(translated)}}]}).encode("utf-8")
+        clock = {"now": 100.0}
+        sleeps = []
+
+        def monotonic():
+            return clock["now"]
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            clock["now"] += seconds
+
+        opener = mock.Mock()
+        opener.open.side_effect = lambda *args, **kwargs: io.BytesIO(response)
+        cfg = {"retries": 1, "llm": {"base_url": "http://local/v1", "model": "m",
+                                     "json_schema": False, "min_interval_seconds": 2}}
+        with mock.patch.object(P.urllib.request, "build_opener", return_value=opener), \
+                mock.patch.object(P, "_last_request", 100.0), \
+                mock.patch.object(P.time, "monotonic", side_effect=monotonic), \
+                mock.patch.object(P.time, "sleep", side_effect=sleep):
+            for _ in range(2):
+                P.ask_llm(cfg, "{}", {"lines": [{"id": "0"}]})
+        self.assertEqual(sleeps, [2.0, 2.0])
+
+        sleeps.clear()
+        clock["now"] = 100.0
+        cfg["llm"]["min_interval_seconds"] = 0
+        with mock.patch.object(P.urllib.request, "build_opener", return_value=opener), \
+                mock.patch.object(P, "_last_request", 100.0), \
+                mock.patch.object(P.time, "monotonic", side_effect=monotonic), \
+                mock.patch.object(P.time, "sleep", side_effect=sleep):
+            for _ in range(2):
+                P.ask_llm(cfg, "{}", {"lines": [{"id": "0"}]})
+        self.assertEqual(sleeps, [])
+
+    def test_strict_ukg_forms(self):
+        source = "You imagined it."
+        rejected = (
+            "{ukg=чол|жін}",
+            "{ukg=чол||нейтр}",
+            "{ukg=чол|жін|нейтр|зайве}",
+            "{ukg=||}",
+        )
+        for tag in rejected:
+            with self.subTest(tag=tag):
+                self.assertEqual(len(P.ukg_errors(tag)), 1)
+                with self.assertRaisesRegex(ValueError, "некоректний {ukg="):
+                    P.restore(tag, source, [])
+                self.assertTrue(any("некоректний {ukg=" in error
+                                    for error in P.line_errors(source, tag)))
+        accepted = "{ukg=чол|жін|нейтр}"
+        self.assertEqual(P.ukg_errors(accepted), [])
+        P.restore(accepted, source, [])
+        self.assertEqual(P.line_errors(source, accepted), [])
+
+
 if __name__ == "__main__":
     unittest.main()

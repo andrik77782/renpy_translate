@@ -5,6 +5,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 LANG = "ukrainian"
+ILLM_RATE_WAIT = 2
+_last_request = time.monotonic()
 
 
 def die(msg):
@@ -191,6 +193,16 @@ SKIP_STATEMENTS = ("voice", "play", "stop", "queue", "scene", "show", "hide",
                    "with", "$", "pause", "nvl", "window", "#")
 GENERATED = {"fonts.rpy", "init_lang.rpy", "uk_gender.rpy"}
 GTAG = re.compile(r'\{ukg=[^{}\[\]\\"|]*\|[^{}\[\]\\"|]*\|[^{}\[\]\\"|]*\}')
+
+def ukg_errors(text):
+    """Return malformed {ukg=...} tags; each tag needs three non-empty forms."""
+    errors = []
+    for match in re.finditer(r"\{ukg=([^{}]*)\}", text):
+        parts = match.group(1).split("|")
+        if len(parts) != 3 or any(not part.strip() for part in parts):
+            errors.append(match.group(0))
+    return errors
+
 
 GENDER_RPY_TEMPLATE = """init python:
     def _uk_gender_tag(tag, argument):
@@ -475,6 +487,8 @@ def restore(translated, source, tokens, cfg=None, speaker=None):
     text = translated.replace("\r", "").replace("\n", " ")
     if not gender_enabled(cfg) and re.search(r"\{ukg=", text):
         raise ValueError("{ukg=...} не можна використовувати, коли gender.enabled=false")
+    if gender_enabled(cfg) and ukg_errors(text):
+        raise ValueError("некоректний {ukg=...} (треба 3 непорожні форми)")
     # A model may copy a runtime variable literally instead of its placeholder.
     # Demask only an unambiguous VAR literal, then run the existing validation.
     for ph, original in tokens:
@@ -601,6 +615,7 @@ def cache_fingerprint(cfg, glossary):
 
 
 def ask_llm(cfg, glossary, payload):
+    global _last_request
     llm = cfg["llm"]
     ids = [x["id"] for x in payload["lines"]]
     schema = {"type": "object", "required": ["translations"], "additionalProperties": False,
@@ -616,20 +631,51 @@ def ask_llm(cfg, glossary, payload):
         body["response_format"] = {"type": "json_schema",
                                    "json_schema": {"name": "t", "strict": True, "schema": schema}}
     body.update(llm.get("extra_body", {}))
+    key = llm.get("api_key")
+    env_name = llm.get("api_key_env")
+    if not key and env_name:
+        key = os.environ.get(env_name, "").strip()
+        if not key:
+            die("немає API-ключа у змінній середовища %s" % env_name)
+    if not key:
+        key = "none"
     req = urllib.request.Request(llm["base_url"].rstrip("/") + "/chat/completions",
                                  data=json.dumps(body).encode("utf-8"),
                                  headers={"Content-Type": "application/json",
-                                          "Authorization": "Bearer " + llm.get("api_key", "none")})
+                                          "Authorization": "Bearer " + key})
     local = re.match(r"https?://(localhost|127\.)", llm["base_url"])
     opener = urllib.request.build_opener(*([urllib.request.ProxyHandler({})] if local else []))
     attempts = max(1, int(cfg.get("retries", 3)))
-    for attempt in range(attempts):
+    rate_retries = max(0, int(llm.get("rate_limit_retries", 8)))
+    rate_limit_wait = float(llm.get("rate_limit_wait", ILLM_RATE_WAIT))
+    min_gap = max(0.0, float(llm.get("min_interval_seconds", 0) or 0))
+    attempt = 0
+    while attempt < attempts:
+        now = time.monotonic()
+        if min_gap > 0:
+            delay = min_gap - (now - _last_request)
+            if delay > 0:
+                time.sleep(delay)
+                now += delay
+        _last_request = now
         try:
             with opener.open(req, timeout=llm.get("timeout", 600)) as r:
                 content = json.load(r)["choices"][0]["message"]["content"]
             break
         except urllib.error.HTTPError as e:
             detail = e.read().decode("utf-8", "replace")[:300]
+            if e.code == 429 and rate_retries > 0:
+                rate_retries -= 1
+                headers = getattr(e, "headers", None)
+                retry_after = headers.get("Retry-After") if headers is not None else None
+                try:
+                    wait = float(retry_after)
+                except (TypeError, ValueError):
+                    wait = rate_limit_wait
+                print("Ліміт API (429): пауза %ds, спроба %d/%d" %
+                      (wait, attempt + 1, attempts), flush=True)
+                time.sleep(wait)
+                continue
             if not 500 <= e.code < 600 or attempt + 1 == attempts:
                 die("LLM відповіла %s після %d спроб: %s "
                     "(якщо не підтримує json_schema, поставте \"json_schema\": false)"
@@ -639,6 +685,7 @@ def ask_llm(cfg, glossary, payload):
                 die("LLM недоступна після %d спроб: %s. Прогрес збережено, запустіть ще раз."
                     % (attempt + 1, e))
         time.sleep(min(2 ** attempt, 30))
+        attempt += 1
     content = re.sub(r"(?s)<think>.*?</think>", "", content or "")
     start, end = content.find("{"), content.rfind("}")
     rows = json.loads(content[start:end + 1])["translations"]
@@ -852,10 +899,8 @@ def line_errors(source, current, cfg=None, speaker=None):
         leaked = untagged_gender(current)
         if leaked is not None:
             errors.append("родова форма «%s» без {ukg=...}: %s" % (leaked, current))
-        for arg in re.findall(r"\{ukg=([^{}]*)\}", current):
-            parts = arg.split("|")
-            if len(parts) != 3 or any(not part.strip() for part in parts):
-                errors.append("некоректний {ukg=...} (треба 3 непорожні форми): %s" % current)
+        for _ in ukg_errors(current):
+            errors.append("некоректний {ukg=...} (треба 3 непорожні форми): %s" % current)
     elif re.search(r"\{ukg=", current):
         errors.append("{ukg=...} використано, хоча gender.enabled=false: %s" % current)
     bare = GTAG.sub("", current)
