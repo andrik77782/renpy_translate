@@ -51,3 +51,6 @@ validate exit 0 — errors 0, empty 48795; scan --only "Step 1/*" exit 0 — р�
 2026-12-24 Step 1 --limit 200, batch_size=40 на Nemo 10107: translate без --force exit 0, 1233.105 s; батчі 575.410 / 278.801 / 82.835 / 68.146 / 227.891 s (40/200…200/200), failures/НЕ ПЕРЕКЛАДЕНО/retry 0; cache 340 рядків.
 validate exit 0 — errors 0, empty 48595; scan --only "Step 1/*" exit 0 — 21490 рядків, перекладено 340. Нові 200: line_errors 0, {ukg=...} 0; видимі кальки/неточності потребують редакторської перевірки.
 Статус: OK для живого прогону й validate/scan; код не змінювався, Nemo не зупиняли; Mamay/build/force/GUI не запускали; commit/push не робили.
+2026-12-24 Mamay Q4 GPU-free: додано правила SYSTEM, slash_gender у restore/line_errors, fallback taskkill/netstat і readiness restore; config mamay.context=8192, gpu_layers=50, min_tokens_per_second=5.0, batch_size=20 (gguf/llm без змін).
+Змінені pipeline.py, test_pipeline.py, translate_with_mamay.py, test_mamay_handoff.py, config.json; живі LLM/Mamay/Nemo не запускали, commit/push не робили. У posix-тесті виявлено відсутній Windows signal.SIGKILL (використано fallback 9). py_compile exit 0; unittest 65 тестів OK; validate exit 1 (очікувано) — 2 помилки слеш-форм у fall_end1.rpy, рядки не перекладали.
+Статус: OK для GPU-free коду й тестів; детектор слеш-форм підтверджено.

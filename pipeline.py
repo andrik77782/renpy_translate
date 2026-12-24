@@ -402,6 +402,34 @@ def untagged_gender(text):
                 break
     return None
 
+SLASH_PART = re.compile(r"^[а-яіїєґ]+$", re.IGNORECASE)
+
+
+def slash_gender(text):
+    """Return a slash-separated gender alternative about the player, or None."""
+    plain = re.sub(r"\{[^{}]*\}", " ", text)
+    tokens = plain.split()
+    strip_chars = ".,;:!?—–()«»\"'’…"
+    for i, raw in enumerate(tokens):
+        cand = raw.strip(strip_chars)
+        if cand.count("/") != 1:
+            continue
+        parts = cand.split("/")
+        if not all(SLASH_PART.match(part) for part in parts):
+            continue
+        near_player = False
+        for previous in reversed(tokens[max(0, i - 3):i]):
+            if previous.endswith((".", "!", "?", "…", ";", ":")):
+                break
+            if previous.strip(strip_chars).lower() == "ти":
+                near_player = True
+                break
+        if near_player or any(
+                GENDER_WORD.match(part) or part.lower() in GENDER_WORDS for part in parts):
+            return cand
+    return None
+
+
 COND = re.compile(r"\{/?(?:if|elif|else)\b[^{}]*\}")
 GLUED = re.compile(r"[^\W\d_](?:\{/?(?:if|elif|else)\b[^{}]*\})+(?=[^\W\d_])")
 
@@ -437,6 +465,9 @@ def restore(translated, source, tokens, cfg=None):
     if tags_nest(source) and not tags_nest(text):
         raise ValueError("порушено вкладеність тегів")
     if gender_enabled(cfg):
+        slashed = slash_gender(text)
+        if slashed:
+            raise ValueError("родова форма через слеш «%s» замість {ukg=...}" % slashed)
         leaked = untagged_gender(text)
         if leaked:
             raise ValueError("родова форма «%s» без {ukg=...}" % leaked)
@@ -482,6 +513,9 @@ Rules:
 - VAR placeholders are runtime values; "vars" shows their code names. Phrase sentences so grammar works for any value.
 - Placeholders listed in "optional" stand for English pronouns, verbs or gendered words. Leave them out and write proper Ukrainian instead.
 - "conditions" shows placeholders that switch text on and off. Every combination of branches must read as a correct sentence, with spaces and punctuation in the right places.
+- Never write masculine/feminine alternatives with a slash like "йшов/йшла"; for the player use {ukg=masculine|feminine|neutral}.
+- Address the player as «ти» (not «ви»), per the glossary.
+- For "conditions": every branch combination must read as a grammatical Ukrainian sentence. If a branch is an English article (a/an/the) or has no natural Ukrainian equivalent, leave that branch empty or restructure the sentence; never leave a stray single letter like "а" in a branch.
 - Apart from source placeholders and Ren'Py tags, do not add square brackets, curly braces or backslashes. Use «» for quotations.
 - Write natural Ukrainian without English calques or English word order; "was with his bike" → "приїхав зі своїм велосипедом", not "був із велосипедом".
 - Follow Ukrainian spelling of adverbs (нерідко, поступово, щодня) and agree gender and number.
@@ -765,6 +799,9 @@ def line_errors(source, current, cfg=None):
         return []
     errors = []
     if gender_enabled(cfg):
+        slashed = slash_gender(current)
+        if slashed is not None:
+            errors.append("родова форма через слеш «%s» замість {ukg=...}: %s" % (slashed, current))
         leaked = untagged_gender(current)
         if leaked is not None:
             errors.append("родова форма «%s» без {ukg=...}: %s" % (leaked, current))

@@ -24,12 +24,55 @@ class TestMamayHandoff(unittest.TestCase):
         with mock.patch.object(T.subprocess, "run", return_value=result):
             self.assertEqual(T.listening_pids(10107), {6532})
 
-    def test_taskkill_missing_pid_code_is_accepted(self):
+    def test_netstat_failure_uses_powershell_fallback(self):
+        results = [
+            SimpleNamespace(returncode=1, stdout="netstat crashed"),
+            SimpleNamespace(returncode=0, stdout="{\"OwningProcess\": 6532}"),
+        ]
+        with mock.patch.object(T.subprocess, "run", side_effect=results) as run:
+            self.assertEqual(T.listening_pids(10107), {6532})
+        self.assertEqual(run.call_count, 2)
+        command = run.call_args_list[1].args[0]
+        self.assertIn("Get-NetTCPConnection -State Listen -LocalPort 10107", command[-1])
+        self.assertEqual(run.call_args_list[1].kwargs["stdin"], subprocess.DEVNULL)
+        self.assertEqual(run.call_args_list[1].kwargs["timeout"], 30)
+
+    def test_taskkill_missing_pid_code_uses_fallback(self):
         with mock.patch.object(T.os, "name", "nt"), \
                 mock.patch.object(T.subprocess, "run",
                                   return_value=SimpleNamespace(returncode=128, stdout=None)), \
+                mock.patch.object(T, "_terminate_windows_process") as fallback, \
                 mock.patch.object(T, "log"):
             T.stop_process_tree(1234)
+        fallback.assert_called_once_with(1234)
+
+    def test_taskkill_already_terminated_race_uses_fallback(self):
+        output = (
+            "ERROR: The process with PID 1234 could not be terminated.\r\n"
+            "Reason: There is no running instance of the task."
+        )
+        with mock.patch.object(T.os, "name", "nt"), \
+                mock.patch.object(T.subprocess, "run",
+                                  return_value=SimpleNamespace(returncode=1, stdout=output)), \
+                mock.patch.object(T, "_terminate_windows_process") as fallback, \
+                mock.patch.object(T, "log"):
+            T.stop_process_tree(1234)
+        fallback.assert_called_once_with(1234)
+
+    def test_taskkill_crash_uses_ctypes_fallback(self):
+        with mock.patch.object(T.os, "name", "nt"), \
+                mock.patch.object(T.subprocess, "run",
+                                  return_value=SimpleNamespace(returncode=3221225794, stdout="crash")), \
+                mock.patch.object(T, "_terminate_windows_process") as fallback, \
+                mock.patch.object(T, "log"):
+            T.stop_process_tree(4321)
+        fallback.assert_called_once_with(4321)
+
+    def test_posix_stop_uses_sigkill(self):
+        with mock.patch.object(T.os, "name", "posix"), \
+                mock.patch.object(T.os, "kill") as kill:
+            T.stop_process_tree(4321)
+        kill.assert_called_once_with(4321, getattr(T.signal, "SIGKILL", 9))
 
     def test_temp_config_and_pipeline_args(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -346,17 +389,89 @@ class TestMamayHandoff(unittest.TestCase):
                 "restore_launcher": str(launcher),
                 "original": {
                     "base_url": "http://127.0.0.1:10107/v1",
+                    "host": "127.0.0.1", "port": 10107,
                     "model": "original.basalt", "startup_timeout": 9,
                 },
             }
-            with mock.patch.object(T, "start_restore_launcher") as start, \
+            with mock.patch.object(T, "wait_for_port_free") as port_free, \
+                    mock.patch.object(T, "start_restore_launcher") as start, \
                     mock.patch.object(T, "wait_for_server", return_value={
                         "data": [{"id": "NemoChonk-original"}]
                     }) as wait, \
                     mock.patch.object(T, "log"):
                 T.restore_original({"llm": {"model": "nemochonk-original"}}, mamay)
+            port_free.assert_called_once_with("127.0.0.1", 10107, 10)
             start.assert_called_once_with(launcher)
             wait.assert_called_once_with("http://127.0.0.1:10107/v1", 9)
+
+    def test_restore_original_does_not_launch_when_port_is_occupied(self):
+        with tempfile.TemporaryDirectory() as directory:
+            launcher = Path(directory) / "restore.bat"
+            launcher.write_text("@echo off\r", encoding="utf-8")
+            mamay = {
+                "restore_launcher": str(launcher),
+                "original": {
+                    "base_url": "http://127.0.0.1:10107/v1",
+                    "host": "127.0.0.1", "port": 10107,
+                },
+            }
+            with mock.patch.object(T, "wait_for_port_free",
+                                  side_effect=RuntimeError("port 10107 is still occupied")), \
+                    mock.patch.object(T, "start_restore_launcher") as start, \
+                    mock.patch.object(T, "wait_for_server") as wait:
+                with self.assertRaisesRegex(RuntimeError, "port 10107 is still occupied"):
+                    T.restore_original({}, mamay)
+            start.assert_not_called()
+            wait.assert_not_called()
+
+    def test_restore_original_waits_for_model_ready(self):
+        with tempfile.TemporaryDirectory() as directory:
+            launcher = Path(directory) / "restore.bat"
+            launcher.write_text("@echo off\r", encoding="utf-8")
+            mamay = {
+                "restore_launcher": str(launcher),
+                "original": {
+                    "base_url": "http://127.0.0.1:10107/v1",
+                    "host": "127.0.0.1", "port": 10107,
+                    "model": "original.basalt", "startup_timeout": 2,
+                },
+            }
+            initial = {"data": [{"id": "NemoChonk-original", "status": {"value": "loading"}}]}
+            loaded = {"data": [{"id": "NemoChonk-original", "status": {"value": "loaded"}}]}
+            clock = [0.0]
+            with mock.patch.object(T, "wait_for_port_free"), \
+                    mock.patch.object(T, "start_restore_launcher"), \
+                    mock.patch.object(T, "wait_for_server", return_value=initial), \
+                    mock.patch.object(T, "request_json", return_value=loaded) as request, \
+                    mock.patch.object(T.time, "monotonic", side_effect=lambda: clock[0]), \
+                    mock.patch.object(T.time, "sleep", side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds)), \
+                    mock.patch.object(T, "log"):
+                T.restore_original({"llm": {"model": "nemochonk-original"}}, mamay)
+            request.assert_called_once()
+
+    def test_restore_original_rejects_eternal_loading(self):
+        with tempfile.TemporaryDirectory() as directory:
+            launcher = Path(directory) / "restore.bat"
+            launcher.write_text("@echo off\r", encoding="utf-8")
+            mamay = {
+                "restore_launcher": str(launcher),
+                "original": {
+                    "base_url": "http://127.0.0.1:10107/v1",
+                    "host": "127.0.0.1", "port": 10107,
+                    "model": "original.basalt", "startup_timeout": 1,
+                },
+            }
+            loading = {"data": [{"id": "NemoChonk-original", "status": {"value": "loading"}}]}
+            clock = [0.0]
+            with mock.patch.object(T, "wait_for_port_free"), \
+                    mock.patch.object(T, "start_restore_launcher"), \
+                    mock.patch.object(T, "wait_for_server", return_value=loading), \
+                    mock.patch.object(T, "request_json", return_value=loading), \
+                    mock.patch.object(T.time, "monotonic", side_effect=lambda: clock[0]), \
+                    mock.patch.object(T.time, "sleep", side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds)), \
+                    mock.patch.object(T, "log"):
+                with self.assertRaisesRegex(RuntimeError, "restored server is still loading"):
+                    T.restore_original({"llm": {"model": "nemochonk-original"}}, mamay)
 
 
     def test_server_log_offset_and_fit_problem(self):

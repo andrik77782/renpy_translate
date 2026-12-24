@@ -399,6 +399,25 @@ class Test(unittest.TestCase):
         self.assertEqual(P.untagged_gender("Ти навколо бачив?"), "бачив")
         self.assertEqual(P.untagged_gender("Ти світло згадав."), "згадав")
 
+    def test_slash_gender(self):
+        source = "You walked."
+        rejected = (
+            "Ти просто йшов/йшла поруч із ними.",
+            "На мить ти уявив/уявила… коли ти вперше сюди приїхав/приїхала…",
+        )
+        for uk in rejected:
+            with self.subTest(uk=uk):
+                self.assertIsNotNone(P.slash_gender(uk))
+                self.assertTrue(any("через слеш" in error
+                                    for error in P.line_errors(source, uk)))
+                with self.assertRaisesRegex(ValueError, "родова форма через слеш"):
+                    P.restore(uk, source, [])
+        for uk in ("Так/ні", "він/вона"):
+            with self.subTest(accepted=uk):
+                self.assertIsNone(P.slash_gender(uk))
+                self.assertEqual(P.line_errors(source, uk), [])
+        self.assertEqual(P.slash_gender("Він рад/рада"), "рад/рада")
+
     def test_gender_skip_restore(self):
         source = "You're here again."
         _, tokens = P.protect(source)
@@ -455,7 +474,7 @@ class Test(unittest.TestCase):
         source = "You imagined it."
         _, tokens = P.protect(source)
         P.restore("Ти уявив це.", source, tokens, disabled)
-        self.assertNotIn("{ukg=", P.system_prompt(disabled))
+        self.assertNotIn(P.GENDER_SYSTEM, P.system_prompt(disabled))
         self.assertIsNone(P.gender_rpy(disabled))
         with self.assertRaisesRegex(ValueError, "gender.enabled=false"):
             P.restore("{ukg=ти уявив|ти уявила|ти уявили}", source, tokens, disabled)

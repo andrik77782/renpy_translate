@@ -1,3 +1,63 @@
+# TASK_SPEC — 2026-12-24 (Mamay Q4: context 8192, критичні фікси валідатора/промпта/wrapper)
+
+## Контекст
+Пробний прогін Mamay Q4_K_M (30 рядків) виявив: (1) модель пише родові форми через слеш («йшов/йшла», «уявив/уявила», «приїхав/приїхала») замість `{ukg=...}`, і валідатор це пропускає; (2) у гілках `{if=...}...{else}...{/if}` з'являються залишкові артиклі («{else}а{/else}»), що ламає фразу; (3) wrapper не зміг прибрати Mamay, коли taskkill впав (0xC0000142), і відновив Nemo у зайняту VRAM (Nemo піднявся в статусі loading і впав). Рішення: лишаємось на Mamay Q4_K_M, context=8192. Живі прогони Mamay НЕ виконувати (це зробить архітектор окремо, бо handoff зупиняє Nemo — backend самого @coder). Усі зміни GPU-free.
+
+## Кроки
+1. `pipeline.py` `SYSTEM`: додати правила (в стилі наявних):
+   - Never write masculine/feminine alternatives with a slash like "йшов/йшла"; for the player use {ukg=masculine|feminine|neutral}.
+   - Address the player as «ти» (not «ви»), per the glossary.
+   - For "conditions": every branch combination must read as a grammatical Ukrainian sentence. If a branch is an English article (a/an/the) or has no natural Ukrainian equivalent, leave that branch empty or restructure the sentence; never leave a stray single letter like "а" in a branch.
+   НЕ змінювати `GENDER_SYSTEM`, `CACHE_FORMAT`, `restore`-контракт крім п.2.
+2. `pipeline.py`: новий helper `slash_gender(text) -> str | None` — шукає токени зі слешем (напр. `йшов/йшла`, `уявив/уявила`, `приїхав/приїхала`, `рад/рада`): токен ділиться на 2 частини, обидві — українські літери; спрацьовує, якщо токен стоїть у межах 3 слів після «ти» АБО будь-яка частина матчить `GENDER_WORD`/`GENDER_WORDS` (щоб не ловити «так/ні», «він/вона» поза контекстом гравця). Викликати:
+   - у `restore()` (коли `gender_enabled(cfg)`): якщо знайдено — `raise ValueError("родова форма через слеш «%s» замість {ukg=...}")`;
+   - у `line_errors()`: додати відповідну помилку для готових рядків.
+   Додати unit-тести на реальних рядках: «Ти просто йшов/йшла поруч із ними.» → помилка; «На мить ти уявив/уявила… коли ти вперше сюди приїхав/приїхала…» → помилка; «Так/ні» і «він/вона» без «ти» поруч → не помилка; `restore` відхиляє такий переклад.
+3. `translate_with_mamay.py` (надійність cleanup/restore):
+   - `stop_process_tree(pid)`: якщо `taskkill` повернув ненульовий код (зокрема 0xC0000142/3221225794) або впав — fallback: на Windows завершити процес через `ctypes` (`OpenProcess(PROCESS_TERMINATE)` + `TerminateProcess`, закрити handle), на інших — `os.kill(pid, SIGKILL)`; якщо і це не вдалося — raise з деталями. Не вважати 0xC0000142 успіхом.
+   - `listening_pids(port)`: якщо `netstat` впав/порожній — fallback через PowerShell `Get-NetTCPConnection -State Listen -LocalPort <port>` (явні DEVNULL stdio, timeout); якщо і це не вдалося — raise.
+   - `restore_original()`: ПЕРЕД запуском launcher'а переконатися, що порт `original.port` вільний (`wait_for_port_free` з коротким таймаутом; якщо зайнятий — raise, не запускати launcher); ПІСЛЯ `wait_for_server` дочекатися, що у `/v1/models` модель має статус готовності (якщо є поле `status.value` — не `loading`/`starting`, напр. `loaded`/`ready`/`idle` або поле відсутнє), полінг до `startup_timeout`, інакше raise «restored server is still loading».
+   - GPU-free тести: taskkill fail → ctypes/os.kill fallback викликано; netstat fail → PowerShell fallback; restore не запускає launcher при зайнятому порту; restore чекає status loading→loaded і падає на вічному loading.
+4. `config.json` (локальний, gitignored): `mamay.context` = 8192; `mamay.gpu_layers` = 50 (якщо при живому тесті не влізе — архітектор зменшить); `mamay.min_tokens_per_second` = 5.0; `batch_size` = 20; `mamay.gguf` лишити Q4_K_M; `llm` не чіпати.
+5. Перевірки: `python -m py_compile pipeline.py translate_with_mamay.py test_pipeline.py test_mamay_handoff.py`; `python -m unittest -v test_pipeline.py test_mamay_handoff.py` — всі OK. Додатково `python pipeline.py validate` (GPU-free, lint): очікується, що він ТЕПЕР покаже помилки слеш-форм у поточних 30 рядках `fall_end1.rpy` (це підтвердження детектора; самі рядки не перекладати).
+6. LAB_LOG.md: 1 короткий запис. Не робити git commit/push; TASK_SPEC.md не чіпати; живі LLM/Mamay/Nemo-перезапуски не запускати.
+
+# TASK_SPEC — 2026-12-24 (варіант B: Mamay Gemma-3-27B Q4_K_M, перші 30 рядків Step 1)
+
+## Мета
+Виконати пробний переклад перших 30 рядків Step 1 через MamayLM-Gemma-3-27B-IT-v2.0-Q4_K_M на GPU, заміряти швидкість і показати якість. Nemo після тесту має лишитися відновленим на 10107.
+
+## Підготовка (обов'язково до запуску)
+1. Зробити бекап (не перезаписувати): `cache/backups/mamay_q4_30/` — копії `config.json`, `workspace/game/tl/ukrainian/Step 1/fall_ended/fall_end1.rpy`, `cache/translations.jsonl`.
+2. У `config.json` (локальний) змінити ЛИШЕ `mamay` і `batch_size`:
+   - `mamay.gguf`: `"C:/local_models/mamay/MamayLM-Gemma-3-27B-IT-v2.0-Q4_K_M.gguf"`
+   - `mamay.context`: 4096
+   - `mamay.gpu_layers`: почати з 999; якщо llama.cpp не влазить (fit-попередження) — зменшити до часткового офлоаду (напр. 50, потім 40) і повторити
+   - `mamay.min_tokens_per_second`: 0.5 (щоб guardrail не блокував експеримент; фактичний t/s все одно заміряти)
+   - `mamay.startup_timeout`: 600; `mamay.request_timeout`: 1800; `mamay.pipeline_timeout`: 3600
+   - `batch_size`: 20 (щоб бачити 2 батчі: 20/30 і 30/30)
+   - `llm` НЕ змінювати. Перед запуском зафіксувати `nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader`.
+3. Переконатися, що зараз Nemo на 10107 слухає (інакше підняти `C:\basalt090\start_basalt_10107.bat`).
+4. Запустити: `python translate_with_mamay.py translate --only "Step 1/fall_ended/fall_end1.rpy" --force --limit 30` (system Python, cwd D:\llm\renpy_translate). Це: VRAM preflight → зупинка Nemo → старт Mamay Q4_K_M → health/models/smoke → pipeline translate 30 рядків → зупинка Mamay → restore Nemo через launcher → verify /v1/models.
+   - Якщо буде fit-попередження (`failed to fit params`) або guardrail швидкості — подивитися `logs/mamay_handoff.log` і `logs/mamay_server.log`, зменшити `mamay.gpu_layers` (50 → 40) і повторити (максимум 3 спроби разом). Якщо і після 40 t/s < 1.0 або smoke падає — зупинитися, відновити Nemo (launcher `start_basalt_10107.bat` від'єднано + перевірити `/v1/models`) і чесно доповісти.
+5. Після прогону обов'язково перевірити відновлення: `http://127.0.0.1:10107/health` + `/v1/models`; при необхідності відновити Nemo вручну launcher-ом. Порт 10108 має бути вільний. Якщо restore у wrapper впав — описати причину; не залишати Mamay живим.
+6. Заміряти швидкість: загальний час wrapper/translate (exit code, тривалість), час старту Mamay і smoke, час кожного батчу з stdout pipeline (`20/30`, `30/30`), t/s із `logs/mamay_server.log` (рядки `eval time = ... tokens per second` і `prompt eval time`) за цей запуск (offset), VRAM під час роботи Mamay (nvidia-smi), фактичне `gpu_layers`, чи був CPU-fallback.
+7. Показати результат: усі 30 пар «EN → UK» (довгі обрізати до ~140 символів, повні пари зберегти у `logs/mamay_q4_30lines.txt`), перевірити збереження плейсхолдерів/тегів і наявність грубих помилок (кальки, обірвані фрази). Виконати `python pipeline.py validate` (exit 0, errors 0) і `python pipeline.py scan --only "Step 1/*"`.
+8. LAB_LOG.md: 1 короткий запис з фактичними числами. Код НЕ змінювати (якщо не знадобиться дрібний фікс `translate_with_mamay.py` для KV-прапорців — тоді мінімально, з тестом). Не робити git commit/push. TASK_SPEC.md не чіпати.
+
+Звіт українською: швидкість (t/s, час батчів, старт/smoke), якість (30 пар або вибірка + шлях до повного файлу), стан Nemo після restore, висновок «Mamay Q4_K_M vs Nemo» щодо якості й швидкості.
+
+# TASK_SPEC — 2026-12-24 (Step 1: чанк 2 — --limit 600, batch 40)
+
+## Мета
+Продовжити накопичення перекладу Step 1 одним довгим запуском (15 батчів по 40).
+
+## Кроки
+1. Перевірити Nemo на 10107 (/health + /v1/models; якщо ні — підняти launcher від'єднано з DEVNULL). `config.json`: `batch_size=40`, `llm`/`mamay` не чіпати.
+2. `python pipeline.py translate --only "Step 1/*" --limit 600` (без `--force`, system Python, cwd D:\llm\renpy_translate). Зафіксувати exit code, загальний час, кількість `НЕ ПЕРЕКЛАДЕНО` і retry-помилок; по можливості додати таймінги першого і останнього батчу та кількість оброблених файлів (які файли Step 1 вже мають переклад).
+3. `python pipeline.py validate` (exit 0, errors 0) і `python pipeline.py scan --only "Step 1/*"`. Показати 5 нових пар (скорочено) і будь-які видимі грубі дефекти (обірвані фрази, поламані теги).
+4. LAB_LOG.md: 1 короткий запис (час, failures, errors, прогрес X/21490, файли). Не робити git commit/push; Nemo не зупиняти; Mamay/build/force/GUI не запускати; код не змінювати; тимчасові файли прибрати.
+
 # TASK_SPEC — 2026-12-24 (Step 1: чанк 1 — --limit 200, batch 40)
 
 ## Мета

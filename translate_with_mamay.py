@@ -5,6 +5,7 @@ requested Step 1 translation; any pipeline arguments are passed through.
 """
 import argparse
 import copy
+import ctypes
 import json
 import os
 import re
@@ -402,20 +403,70 @@ def last_eval_tokens_per_second(text):
 
 
 def listening_pids(port):
-    result = subprocess.run(
-        ["netstat", "-ano", "-p", "TCP"], stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, close_fds=True,
-        universal_newlines=True, encoding="utf-8", errors="replace", timeout=30,
+    port = int(port)
+    netstat_detail = ""
+    try:
+        result = subprocess.run(
+            ["netstat", "-ano", "-p", "TCP"], stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, close_fds=True,
+            universal_newlines=True, encoding="utf-8", errors="replace", timeout=30,
+        )
+        output = result.stdout or ""
+        if isinstance(output, bytes):
+            output = output.decode("utf-8", "replace")
+        if result.returncode == 0 and output.strip():
+            pids = set()
+            for line in output.splitlines():
+                fields = line.split()
+                if len(fields) < 5 or fields[0].upper() != "TCP" or not fields[2].endswith(":0"):
+                    continue
+                if fields[1].rsplit(":", 1)[-1] == str(port):
+                    try:
+                        pids.add(int(fields[4]))
+                    except ValueError:
+                        continue
+            return pids
+        netstat_detail = "exit code %s: %s" % (result.returncode, output.strip())
+    except (OSError, subprocess.SubprocessError) as exc:
+        netstat_detail = str(exc)
+
+    command = (
+        "Get-NetTCPConnection -State Listen -LocalPort %d | "
+        "Select-Object OwningProcess | ConvertTo-Json -Compress" % port
     )
+    try:
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", command],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            close_fds=True, universal_newlines=True, encoding="utf-8", errors="replace", timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError("netstat failed: %s; PowerShell fallback failed: %s"
+                           % (netstat_detail, exc)) from exc
+    output = result.stdout or ""
+    if isinstance(output, bytes):
+        output = output.decode("utf-8", "replace")
     if result.returncode:
-        raise RuntimeError("netstat failed: %s" % result.stdout.strip())
+        raise RuntimeError("netstat failed: %s; PowerShell fallback failed: %s"
+                           % (netstat_detail, output.strip()))
+    text = output.strip()
+    if not text:
+        return set()
+    try:
+        payload = json.loads(text)
+    except ValueError as exc:
+        raise RuntimeError("cannot parse PowerShell listener output: %s" % text[:500]) from exc
+    if isinstance(payload, dict):
+        payload = [payload]
+    if not isinstance(payload, list):
+        raise RuntimeError("invalid PowerShell listener output: %s" % text[:500])
     pids = set()
-    for line in result.stdout.splitlines():
-        fields = line.split()
-        if len(fields) < 5 or fields[0].upper() != "TCP" or not fields[2].endswith(":0"):
-            continue
-        if fields[1].rsplit(":", 1)[-1] == str(port):
-            pids.add(int(fields[4]))
+    for item in payload:
+        value = item.get("OwningProcess") if isinstance(item, dict) else item
+        try:
+            pids.add(int(value))
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError("invalid listener PID in PowerShell output: %r" % value) from exc
     return pids
 
 
@@ -443,12 +494,46 @@ def read_processes():
     return payload or []
 
 
+def _terminate_windows_process(pid):
+    """Terminate one Windows process without relying on taskkill's exit code."""
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    open_process = kernel32.OpenProcess
+    open_process.argtypes = [ctypes.c_uint, ctypes.c_int, ctypes.c_uint]
+    open_process.restype = ctypes.c_void_p
+    handle = open_process(0x0001, False, int(pid))  # PROCESS_TERMINATE
+    if not handle:
+        error = ctypes.get_last_error()
+        raise OSError(error, "OpenProcess(PROCESS_TERMINATE) failed for PID %s" % pid)
+    try:
+        terminate = kernel32.TerminateProcess
+        terminate.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        terminate.restype = ctypes.c_int
+        if not terminate(handle, 1):
+            error = ctypes.get_last_error()
+            raise OSError(error, "TerminateProcess failed for PID %s" % pid)
+    finally:
+        close_handle = kernel32.CloseHandle
+        close_handle.argtypes = [ctypes.c_void_p]
+        close_handle.restype = ctypes.c_int
+        close_handle(handle)
+
+
 def stop_process_tree(pid):
     """Kill only a PID already identified by the caller, including its children."""
     pid = int(pid)
-    if os.name == "nt":
-        # taskkill output is diagnostic only.  A temporary file keeps the
-        # existing "not found" handling without inheriting wrapper std handles.
+    if os.name != "nt":
+        try:
+            # Windows Python has no SIGKILL constant; 9 is its POSIX value.
+            os.kill(pid, getattr(signal, "SIGKILL", 9))
+        except ProcessLookupError:
+            pass
+        except OSError as exc:
+            raise RuntimeError("os.kill PID %s failed: %s" % (pid, exc)) from exc
+        return
+
+    task_error = ""
+    try:
+        # A temporary file keeps taskkill output away from wrapper std handles.
         with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as stream:
             result = subprocess.run(
                 ["taskkill", "/PID", str(pid), "/T", "/F"], stdin=subprocess.DEVNULL,
@@ -459,15 +544,20 @@ def stop_process_tree(pid):
         captured = getattr(result, "stdout", None)
         if not output and captured:
             output = captured.decode("utf-8", "replace").strip() if isinstance(captured, bytes) else str(captured).strip()
-        if result.returncode not in (0, 128) and "not found" not in output.lower() and "не знайдено" not in output.lower():
-            detail = output or "exit code %s" % result.returncode
-            raise RuntimeError("taskkill PID %s failed: %s" % (pid, detail))
-        log("taskkill PID %s: %s" % (pid, output))
-    else:
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
+        if result.returncode == 0:
+            log("taskkill PID %s: %s" % (pid, output))
+            return
+        task_error = "exit code %s: %s" % (result.returncode, output)
+    except Exception as exc:
+        task_error = "%s: %s" % (type(exc).__name__, exc)
+
+    try:
+        _terminate_windows_process(pid)
+    except Exception as exc:
+        raise RuntimeError("taskkill PID %s failed: %s; ctypes fallback failed: %s"
+                           % (pid, task_error, exc)) from exc
+    log("taskkill PID %s failed; ctypes fallback terminated PID %s: %s"
+        % (pid, pid, task_error))
 
 
 def port_open(host, port):
@@ -743,6 +833,50 @@ def restored_model_matches(ids, expected_values):
     return False
 
 
+def restored_model_ready(payload, expected_values):
+    """Return whether the expected model is present and no longer loading."""
+    data = payload.get("data", []) if isinstance(payload, dict) else []
+    if not isinstance(data, list):
+        return False
+    for item in data:
+        if not isinstance(item, dict) or not item.get("id"):
+            continue
+        if not restored_model_matches([str(item["id"])], expected_values):
+            continue
+        status = item.get("status")
+        if isinstance(status, dict):
+            value = status.get("value")
+        elif isinstance(status, str):
+            value = status
+        else:
+            value = None
+        if value is not None and str(value).strip().lower() in ("loading", "starting"):
+            return False
+        return True
+    return False
+
+
+def wait_for_restored_model(base_url, timeout, expected_values, initial_payload=None):
+    """Poll /v1/models until the restored model leaves loading/starting."""
+    deadline = time.monotonic() + float(timeout)
+    payload = initial_payload
+    last_error = "no ready original model"
+    while True:
+        if payload is not None and restored_model_ready(payload, expected_values):
+            return payload
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError("restored server is still loading: %s" % last_error)
+        time.sleep(min(1, remaining))
+        try:
+            payload = request_json(
+                base_url.rstrip("/") + "/models", max(1, min(5, int(remaining) + 1))
+            )
+            last_error = "no ready original model"
+        except Exception as exc:
+            last_error = str(exc)
+
+
 def start_restore_launcher(launcher):
     """Launch the restore batch in a separate minimized, detached console.
 
@@ -777,14 +911,21 @@ def restore_original(cfg, mamay):
     launcher = Path(mamay["restore_launcher"])
     if not launcher.exists():
         raise RuntimeError("restore launcher does not exist: %s" % launcher)
+    parts = urlsplit(original["base_url"])
+    host = original.get("host") or parts.hostname or "127.0.0.1"
+    port = int(original.get("port") or parts.port or 80)
+    # A launcher must not start while the old server still owns its port.
+    wait_for_port_free(host, port, original.get("restore_port_timeout", 10))
     log("restoring original model through %s" % launcher)
     start_restore_launcher(launcher)
-    payload = wait_for_server(original["base_url"], original.get("startup_timeout", 300))
+    timeout = original.get("startup_timeout", 300)
+    payload = wait_for_server(original["base_url"], timeout)
     ids = model_ids(payload)
     expected = [cfg.get("llm", {}).get("model", ""), original.get("model", "")]
     if not restored_model_matches(ids, expected):
         raise RuntimeError("restored server does not report the original model: %s" % ids)
-    log("original model restored and verified: %s" % ids)
+    payload = wait_for_restored_model(original["base_url"], timeout, expected, payload)
+    log("original model restored and verified: %s" % model_ids(payload))
 
 
 def run_handoff(config_path, pipeline_args):
