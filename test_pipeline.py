@@ -553,6 +553,34 @@ class Test(unittest.TestCase):
                 self.assertEqual(P.line_errors(source, uk), [])
         self.assertEqual(P.slash_gender("Він рад/рада"), "рад/рада")
 
+    def test_gemma100_real_pairs_accepted(self):
+        rows = (
+            (
+                "a354a361",
+                "That was another thing you had in common, you guessed.",
+                "Це була ще одна спільна риса, на твою думку.",
+            ),
+            (
+                "cf056133",
+                "Too bad for him, and good for you! You could drink milk by the gallon if you wanted.",
+                "Шкода для нього, і добре для тебе! Ти міг(-ла/-ло) пити молоко галонами, якби захотів(-ла/-ло).",
+            ),
+            (
+                "48f554ba",
+                "You'd just witnessed an incredible downside of being so well-known: everybody was aware of what you weren't supposed to be doing and could call you out on it.",
+                "Ти щойно став(-ла/-ло) свідком неймовірного мінуса того, щоб бути таким відомим: усі знають, чого тобі не слід робити, і можуть вказати на це.",
+            ),
+            (
+                "5db1c062",
+                "Tamarack couldn't remain quiet any longer. You were honestly surprised she'd waited as long as she did.",
+                "Тамарак більше не могла мовчати. Ти щиро здивувався(-лась/-лося), що вона чекала так довго.",
+            ),
+        )
+        for key, source, current in rows:
+            with self.subTest(key=key):
+                self.assertEqual(P.line_errors(source, current, None, "narrator"), [])
+                self.assertEqual(P.restore(current, source, [], None, "narrator"), current)
+
     def test_player_formal(self):
         source = ("You were simply walking alongside them. Your own two feet were your only way around the world. "
                   "Unless [opal.name!c] could drive you somewhere.")

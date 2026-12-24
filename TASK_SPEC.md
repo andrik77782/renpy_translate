@@ -1,3 +1,14 @@
+# TASK_SPEC — 2026-12-25 (GPU-free regression для 4 рядків Gemma 100)
+
+## Контекст
+Фоновий живий прогін Gemma 4 з `--limit 100` завершився з `exit 2`: 96 рядків пройшли, 4 залишилися без запису в `.rpy` через повідомлення валідатора. Після цього `validate` — exit 0. У кеші є всі 4 переклади, але локальна GPU-free перевірка поточного коду для них повертає `line_errors == []` та успішний `restore`.
+
+## Завдання `@coder`
+1. Прочитати найновішу секцію TASK_SPEC і актуальні `pipeline.py`/`test_pipeline.py`.
+2. Додати regression-тести на чотири реальні пари source/UK (a354a361, cf056133, 48f554ba, 5db1c062), які відтворюють помилки «ваша», слеш-родів і `міг/став/здивувався` без `{ukg=...}`. Не змінювати production код, якщо поточний валідатор уже коректно приймає ці тексти; за потреби зробити найменший безпечний фікс.
+3. Не змінювати `config.json`, `.mamay-config-*.json`, `.rpy`, `cache/translations.jsonl`, `glossary.json` і живі сервери. Не запускати живий переклад, Mamay, Nemo, lint/build чи GUI.
+4. Запустити system Python: `python -m py_compile pipeline.py test_pipeline.py`; `python -m unittest test_pipeline.py test_gemini_pool.py test_mamay_handoff.py`.
+5. Дописати в `LAB_LOG.md` результат живого Gemma-100 прогону та GPU-free перевірки. Commit/push не робити; TASK_SPEC.md не редагувати.
 # TASK_SPEC — 2026-12-25 (Фіксація результату Gemma 4 та перехід на перевірений Nemo для виконання DoD)
 
 ## Контекст

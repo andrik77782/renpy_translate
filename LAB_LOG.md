@@ -100,4 +100,9 @@ python pipeline.py validate — exit 0 за 21.948 s, помилок 0, непе
 Перевірки OK: `python -m json.tool .mamay-config-gemma-live.json` — exit 0; `git check-ignore .mamay-config-gemma-live.json` — exit 0; SHA-256 `config.json` і `TASK_SPEC.md` не змінилися.
 Живі сервери, переклад, Mamay, Nemo, тести, lint/build і GUI не запускалися; код, `.rpy`, cache, глосарій і `TASK_SPEC.md` не змінювалися; помилок під час виконання не виникло; commit/push не робили.
 Статус: OK.
+2026-12-25 GPU-free regression для 4 рядків Gemma 100: живий Gemma 4 --limit 100 завершився exit 2 — 96 рядків пройшли, 4 залишилися без запису в .rpy через повідомлення валідатора; у кеші є всі 4, подальший validate exit 0.
+Додано test_gemma100_real_pairs_accepted у test_pipeline.py з реальними парами a354a361, cf056133, 48f554ba, 5db1c062; поточні line_errors для всіх == [] і restore успішний, production pipeline.py не змінювався.
+Початковий temp-probe дав ModuleNotFoundError через sys.path; після додавання проекту до sys.path усі 4 пари пройшли. Перевірка OK: python -m py_compile pipeline.py test_pipeline.py — exit 0.
+Перевірка OK (system Python): python -m unittest test_pipeline.py test_gemini_pool.py test_mamay_handoff.py — 96 тестів OK. Мною змінено лише test_pipeline.py і LAB_LOG.md; config.json, .mamay-config-*.json, .rpy, cache/translations.jsonl, glossary.json, TASK_SPEC.md і живі сервери не змінювалися (TASK_SPEC.md уже мав незакомічені зміни архітектора).
+Живий переклад, Mamay, Nemo, lint/build і GUI не запускалися; commit/push немає. Статус: OK.
 
