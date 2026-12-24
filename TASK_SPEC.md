@@ -1,3 +1,18 @@
+# TASK_SPEC — 2026-12-24 (живий короткий прогін translate --limit 20 на Nemo)
+
+## Мета
+Оцінити живий переклад через основний Nemo-backend: підняти сервер на 10107, перекласти перші 20 рядків `Step 1/*` без `--force` (кеш зараз 0 байт), перевірити якість і відхилення валідатора. Mamay не запускати.
+
+## Кроки
+1. Перевірити, чи слухає 10107 (`http://127.0.0.1:10107/v1/models`). Якщо ні — запустити `C:\basalt090\start_basalt_10107.bat` від'єднано/згорнуто з `DEVNULL` stdio (напр. `cmd.exe /c ...` через Popen з `stdin/stdout/stderr=DEVNULL`, `CREATE_NEW_CONSOLE`, мінімізовано, як `start_restore_launcher`), НЕ блокуватися на його `pause`. Чекати до 300 с `/health` і непорожній `/v1/models`; зафіксувати id моделі та `nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader`.
+2. Виконати `python pipeline.py translate --only "Step 1/*" --limit 20` (system Python, cwd D:\llm\renpy_translate; БЕЗ `--force`). Зафіксувати exit code, тривалість, рядки прогресу, кількість `НЕ ПЕРЕКЛАДЕНО`.
+3. Показати з фактичного `workspace/game/tl/ukrainian/Step 1/...` (або з `cache/translations.jsonl`): перші ~10 пар «оригінал → український переклад», чи збережені `[[TAG_n]]`/`[[VAR_n]]`→`{...}`/`[...]`, чи є `{ukg=...}` де доречно, чи немає росіянізмів/кальок у видимому прикладі.
+4. Виконати `python pipeline.py validate` (lint; очікування: помилок 0; якщо з'являться нові помилки в перекладених рядках — навести точні рядки). Виконати `python pipeline.py scan` для підсумку «рядків / перекладено».
+5. НЕ запускати `build`, `translate` без `--limit`, `--force`, Mamay-handoff, `translate_with_mamay.py`. Nemo-сервер ПІСЛЯ прогону не зупиняти (лишити як було). Не робити git commit/push; не змінювати код, якщо не виникне явного бага (тоді — мінімальний фікс + тест і описати в звіті).
+6. LAB_LOG.md: 1 короткий запис у кінці з фактичними числами (модель, час, exit code, failures, errors, перекладено).
+
+Звіт українською: фактичні exit codes/час, приклади перекладів, failures/помилки lint, `git status --short`.
+
 # TASK_SPEC — 2026-12-24 (GPU-free validate/lint/build + чиста тестова копія гри)
 
 ## Мета
