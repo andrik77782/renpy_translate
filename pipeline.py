@@ -483,6 +483,9 @@ Rules:
 - Placeholders listed in "optional" stand for English pronouns, verbs or gendered words. Leave them out and write proper Ukrainian instead.
 - "conditions" shows placeholders that switch text on and off. Every combination of branches must read as a correct sentence, with spaces and punctuation in the right places.
 - Apart from source placeholders and Ren'Py tags, do not add square brackets, curly braces or backslashes. Use «» for quotations.
+- Write natural Ukrainian without English calques or English word order; "was with his bike" → "приїхав зі своїм велосипедом", not "був із велосипедом".
+- Follow Ukrainian spelling of adverbs (нерідко, поступово, щодня) and agree gender and number.
+- Transliterate proper names consistently according to the Glossary.
 - Follow the glossary for names, gender and ти/ви.
 Answer with JSON only: {"translations": [{"id": "1", "uk": "..."}]}
 Glossary:
