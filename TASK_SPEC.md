@@ -1,3 +1,28 @@
+# TASK_SPEC — 2026-12-25 (правило: live translation лише через Gemma 4)
+
+## Скасування
+Попередній експеримент із Mamay-handoff скасовано. Користувач уточнив backend: для live translation проєкту має бути **Gemma 4**, а не Mamay і не Nemo.
+
+## Завдання `@coder`
+1. Оновити кореневий `AGENTS.md`, розділ «Backend для перекладу», щоб він містив однозначне правило:
+   - live translation використовує **Gemma 4 26B A4B Ultra Uncensored** (`gemma4-un`, порт `10109`, launcher `C:\basalt090\start_basalt_10109.bat`);
+   - Nemo (`10107`) і Mamay (`10108`, `translate_with_mamay.py`) не використовуються для live translation проєкту;
+   - інший backend допускається лише після явного рішення користувача.
+2. Не змінювати код, `config.json`, `.rpy`, cache, глосарій, тести й `TASK_SPEC.md`. Не запускати живий переклад, Mamay, Nemo, lint/build чи GUI. Commit/push не робити.
+3. Дописати короткий запис у `LAB_LOG.md`. Поверни стислий звіт українською.
+# TASK_SPEC — 2026-12-25 (живий Mamay-handoff: контрольний прогін 20 рядків)
+
+## Правило
+Згідно з новим `AGENTS.md`, Nemo не використовується для live translation проєкту. Наступний експеримент архітектора виконує `translate_with_mamay.py`; Nemo зупиняється й відновлюється лише механікою існуючого wrapper.
+
+## Команда
+`python translate_with_mamay.py translate --only "Step 1/prologue5b.rpy" --limit 20` без `--force`.
+
+## Перевірки після завершення
+- health/models Mamay і відновлення Nemo за логами wrapper;
+- `python pipeline.py validate` — очікувано exit 0;
+- `python pipeline.py scan --only "Step 1/prologue5b.rpy"`;
+- короткий запис у `LAB_LOG.md` через `@coder` окремим завданням.
 # TASK_SPEC — 2026-12-25 (правило проєкту: не перекладати через Nemo)
 
 ## Завдання `@coder`

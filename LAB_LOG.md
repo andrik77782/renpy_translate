@@ -92,4 +92,8 @@ python pipeline.py validate — exit 0 за 21.948 s, помилок 0, непе
 2026-12-25 Документація: створено кореневий `AGENTS.md` із обов’язковим розділом «Backend для перекладу»: Nemo не використовується для live translation проєкту; живий переклад — через Mamay-handoff або явно обраний/налаштований backend.
 Змінені мною лише `AGENTS.md` і `LAB_LOG.md`; код, config, тести, `.rpy`, cache, глосарій і `TASK_SPEC.md` не змінювалися; живий переклад, Mamay, lint/build, GUI, commit/push не виконувалися.
 Перевірки: documentation-only, збірка/тести не запускалися; помилок під час створення правил не виникло. Статус: OK.
+2026-12-25 Документація: оновлено правило backend для live translation — Gemma 4 26B A4B Ultra Uncensored (`gemma4-un`, порт `10109`, launcher `C:\basalt090\start_basalt_10109.bat`); Nemo (`10107`) і Mamay (`10108`, `translate_with_mamay.py`) для live translation не використовуються, інший backend лише після явного рішення користувача.
+Змінені лише `AGENTS.md` і `LAB_LOG.md`; `TASK_SPEC.md`, код, config, тести, `.rpy`, cache та глосарій не редагувалися; живий переклад, Mamay, Nemo, lint/build і GUI не запускалися, commit/push немає.
+Перевірки: documentation-only, збірка/тести не запускалися; помилок під час оновлення правил не виникло.
+Статус: OK.
 
