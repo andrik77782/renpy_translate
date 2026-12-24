@@ -70,3 +70,6 @@ validate exit 1 (очікувано): помилок 8, неперекладен
 Змінені pipeline.py, test_pipeline.py, translate_gemini_pool.py, test_gemini_pool.py; під час тестів виправлено пріоритет % у імені temp config; config/.rpy/живі сервери не змінювалися, commit/push немає.
 Перевірки OK: python -m py_compile pipeline.py translate_gemini_pool.py test_pipeline.py test_gemini_pool.py — exit 0; python -m unittest test_pipeline.py test_gemini_pool.py test_mamay_handoff.py — 93 тести OK. validate exit 1 (очікувано) — 1 помилка fall_end1.rpy:13, неперекладених 48325.
 Статус: OK для GPU-free коду й тестів; живі LLM/GPU не запускалися. --limit передається кожному дочірньому запуску, раннер зупиняється на першому exit 0.
+2026-12-24 Живий pool: 503 і хибні «ви»: player_formal нормалізує VAR-плейсхолдери та розпізнає X and you / You and X; додано regression-тести реальних рядків 1153/1657.
+Змінені pipeline.py, test_pipeline.py та gitignored .mamay-config-gemini-pool.json (retries=8, gemini_pool.rate_limit_wait=30); config.json, .rpy і glossary.json не змінювалися.
+Перевірки OK (system Python): py_compile pipeline.py test_pipeline.py translate_gemini_pool.py — exit 0; unittest test_pipeline.py test_gemini_pool.py test_mamay_handoff.py — 94 тести OK. Мережу/живі сервери/validate/build не запускали, commit/push немає. Статус: OK.

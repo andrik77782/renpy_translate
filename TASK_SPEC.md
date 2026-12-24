@@ -1,3 +1,33 @@
+# TASK_SPEC — 2026-12-24 (живий pool: 503 і хибні «ви»)
+
+## Контекст
+Pool-прогін `prologue5b.rpy --limit 240` дав 295 перекладених рядків, але два доступні lite-моделі впали на 503 після 3 спроб, а `gemini-3.1-flash-lite` повернув 5 відхилень. Пряма probe показала: рядки 1153 і 1657 мають хибне спрацювання `player_formal` через множинні конструкції `Qiu and you` та `You and [opal.term!l]`; інші відхилення — відсутній `{ukg=...}`.
+
+## Завдання `@coder`
+1. У `pipeline.py` виправити `player_formal`/`FORMAL_PLURAL`: нормалізувати VAR-плейсхолдери у source перед пошуком множинних конструкцій і розпізнавати `X and you` та `You and X`, не послаблюючи виявлення звичайного однолітнього «ви».
+2. Додати regression-тести у `test_pipeline.py` для реальних рядків 1153 і 1657; зберегти існуючі тести однолітніх і множинних рядків.
+3. Лише в локальному gitignored `.mamay-config-gemini-pool.json` збільшити `retries` до 8 і встановити `gemini_pool.rate_limit_wait` = 30 (не змінювати `config.json`, моделі, batch_size та інші шляхи).
+4. Запустити `python -m py_compile pipeline.py test_pipeline.py translate_gemini_pool.py` і `python -m unittest test_pipeline.py test_gemini_pool.py test_mamay_hama_y_handoff.py` (якщо назва тестового файла інша — використати правильну `test_mamay_handoff.py`). Не запускати мережу, живі сервери, validate/build і commit/push; не редагувати `.rpy`, `glossary.json` та інші config-файли.
+5. Додати один короткий запис у `LAB_LOG.md` із результатами. Не чіпати TASK_SPEC.md.
+# TASK_SPEC — 2026-12-24 (живий pool-прогін: локальний gitignored-конфіг)
+
+## Завдання
+Після commit d3b22a5 pool-раннер і fast-fail пройшли 93 GPU-free тести. Для живого тесту потрібен окремий локальний конфіг, який не змінює `config.json`.
+
+## Кроки
+1. Створи `D:\llm\renpy_translate\.mamay-config-gemini-pool.json` на основі існуючого `.mamay-config-gemini-lite.json` (усі шляхи, `api_key`, `mamay`, `test_game_dir` зберегти).
+2. Додай секцію `gemini_pool`:
+   - `models`: `gemini-3.5-flash`, `gemini-3.6-flash`, `gemini-3.5-flash-lite`, `gemini-flash-lite-latest`, `gemini-3.1-flash-lite` (спочатку дві вже вичерпані моделі, потім доступні lite-моделі);
+   - `batch_size`: 120;
+   - `min_interval_seconds`: 4.5;
+   - `rate_limit_wait`: 60;
+   - `rate_limit_retries`: 8;
+   - `temperature`: 0.25;
+   - `extra_body`: `{ "reasoning_effort": "low" }`;
+   - `timeout`: 600.
+3. Переконайся, що `llm.base_url` — `https://generativelanguage.googleapis.com/v1beta/openai`, а в `llm` є `api_key`; топ-level `api_key` теж зберігається. `batch_size` у корені конфіга також має бути 120.
+4. Лише перевір JSON через `python -m json.tool .mamay-config-gemini-pool.json` (exit 0). Не редагуй code/tests/.rpy/config.json, не запускай мережу, не робіть commit/push, TASK_SPEC.md не чіпай.
+5. Поверни стислий звіт: шлях конфіга, модельний список і результат JSON-перевірки.
 # TASK_SPEC — 2026-12-24 (квота Gemini: fast-fail денної квоти, ощадливий split, pool-раннер по моделях)
 
 ## Контекст (факти живих прогонів)

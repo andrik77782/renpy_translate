@@ -605,6 +605,18 @@ class Test(unittest.TestCase):
             with self.subTest(source=source[:45]):
                 self.assertEqual(P.line_errors(source, current, None, "narrator"), [])
 
+    def test_player_formal_var_plural_real_lines_1153_1657(self):
+        rows = (
+            (1153, "That was right. Qiu and you were already great friends.",
+             "Це було правдою. Цю і ви вже були чудовими друзями."),
+            (1657, "You and [opal.term!l] kept walking together up the stairs. In the hall, your paths parted ways.",
+             "Ви та [opal.term!l] продовжували йти разом сходами. У залі ваші шляхи розійшлися."),
+        )
+        for line, source, current in rows:
+            with self.subTest(line=line):
+                self.assertIsNone(P.player_formal(current, source, "narrator"))
+                self.assertEqual(P.line_errors(source, current, None, "narrator"), [])
+
     def test_player_formal_real_singular_lines(self):
         rows = (
             (

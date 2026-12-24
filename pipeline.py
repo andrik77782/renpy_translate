@@ -454,9 +454,11 @@ def slash_gender(text):
 
 FORMAL_PLAYER = re.compile(
     r"(?<!\w)(?:ви|вас|вам|вами|ваш\w*)(?!\w)", re.IGNORECASE)
+VAR_PLACEHOLDER = re.compile(r"\[(?:[^\[\]]|\[[^\[\]]*\])*\]")
 FORMAL_PLURAL = re.compile(
     r"\b(?:you\s+(?:and\s+\w+|two|three|four|five|both|all|guys|kids|children|people)|"
-    r"of\s+you|yourselves|your\s+(?:group|family|parents|friends|class|team|folks))\b",
+    r"\w+\s+and\s+you|of\s+you|yourselves|"
+    r"your\s+(?:group|family|parents|friends|class|team|folks))\b",
     re.IGNORECASE)
 FORMAL_YOU = re.compile(r"\byou(?:r|rs|rself|rselves)?\b", re.IGNORECASE)
 
@@ -465,7 +467,7 @@ def player_formal(text, source, speaker):
     """Return the first formal/plural «ви»-word addressed to the player, or None."""
     if not speaker or speaker.casefold() != "narrator":
         return None
-    folded_source = source.casefold()
+    folded_source = VAR_PLACEHOLDER.sub("var", source.casefold())
     if not FORMAL_YOU.search(folded_source) or FORMAL_PLURAL.search(folded_source):
         return None
     plain = re.sub(r"\{[^{}]*\}", " ", text)
