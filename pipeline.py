@@ -5,7 +5,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 LANG = "ukrainian"
-ILLM_RATE_WAIT = 2
+RATE_LIMIT_WAIT = 30
 _last_request = time.monotonic()
 
 
@@ -202,6 +202,16 @@ def ukg_errors(text):
         if len(parts) != 3 or any(not part.strip() for part in parts):
             errors.append(match.group(0))
     return errors
+
+
+def collapse_ukg(text):
+    """Replace a valid {ukg=X|X|X} tag with its single visible form."""
+    def replace(match):
+        forms = [part.strip() for part in match.group(1).split("|")]
+        if len(forms) == 3 and forms[0] and forms[0] == forms[1] == forms[2]:
+            return forms[0]
+        return match.group(0)
+    return re.sub(r"\{ukg=([^{}]*)\}", replace, text)
 
 
 GENDER_RPY_TEMPLATE = """init python:
@@ -489,6 +499,8 @@ def restore(translated, source, tokens, cfg=None, speaker=None):
         raise ValueError("{ukg=...} не можна використовувати, коли gender.enabled=false")
     if gender_enabled(cfg) and ukg_errors(text):
         raise ValueError("некоректний {ukg=...} (треба 3 непорожні форми)")
+    if gender_enabled(cfg):
+        text = collapse_ukg(text)
     # A model may copy a runtime variable literally instead of its placeholder.
     # Demask only an unambiguous VAR literal, then run the existing validation.
     for ph, original in tokens:
@@ -571,6 +583,7 @@ Rules:
 - The player character is always addressed as «ти» (second person singular, informal): never «ви», «вас», «вам», «ваші». Only a child speaking politely to an unfamiliar adult may use «ви» (see glossary).
 - Never dodge gendered forms by switching to «ви» or plural; for the player use {ukg=masculine|feminine|neutral}.
 - For "conditions": every branch combination must read as a grammatical Ukrainian sentence. If a branch is an English article (a/an/the) or has no natural Ukrainian equivalent, leave that branch empty or restructure the sentence; never leave a stray single letter like "а" in a branch.
+- Some lines include a "note" saying why the previous translation was rejected; fix that exact problem and return the full line again.
 - Apart from source placeholders and Ren'Py tags, do not add square brackets, curly braces or backslashes. Use «» for quotations.
 - Write natural Ukrainian without English calques or English word order; "was with his bike" → "приїхав зі своїм велосипедом", not "був із велосипедом".
 - Follow Ukrainian spelling of adverbs (нерідко, поступово, щодня) and agree gender and number.
@@ -647,7 +660,7 @@ def ask_llm(cfg, glossary, payload):
     opener = urllib.request.build_opener(*([urllib.request.ProxyHandler({})] if local else []))
     attempts = max(1, int(cfg.get("retries", 3)))
     rate_retries = max(0, int(llm.get("rate_limit_retries", 8)))
-    rate_limit_wait = float(llm.get("rate_limit_wait", ILLM_RATE_WAIT))
+    rate_limit_wait = float(llm.get("rate_limit_wait", RATE_LIMIT_WAIT))
     min_gap = max(0.0, float(llm.get("min_interval_seconds", 0) or 0))
     attempt = 0
     while attempt < attempts:
@@ -695,11 +708,12 @@ def ask_llm(cfg, glossary, payload):
     return got
 
 
-def translate_batch(cfg, glossary, batch, context, retries, failures):
+def translate_batch(cfg, glossary, batch, context, retries, failures, notes=None):
     """Returns {key: escaped_uk}. Retries bad lines, then splits the batch."""
     if retries < 1:
         raise ValueError("retries має бути не менше 1")
     result, pending = {}, list(batch)
+    notes = {} if notes is None else dict(notes)
     last = "немає спроб"
     for _ in range(retries):
         if not pending:
@@ -709,6 +723,8 @@ def translate_batch(cfg, glossary, batch, context, retries, failures):
             masked, tokens = protect(it.source)
             masks[str(i)] = tokens
             row = {"id": str(i), "speaker": it.speaker, "en": masked}
+            if it.key in notes:
+                row["note"] = notes[it.key]
             variables = {p: t for p, t in tokens if p.startswith("[[VAR")}
             if variables:
                 row["vars"] = variables
@@ -727,17 +743,23 @@ def translate_batch(cfg, glossary, batch, context, retries, failures):
         bad = []
         for i, it in enumerate(pending):
             try:
-                result[it.key] = restore(got[str(i)], it.source, masks[str(i)], cfg, it.speaker)
+                restored = restore(got[str(i)], it.source, masks[str(i)], cfg, it.speaker)
             except ValueError as e:
+                notes[it.key] = str(e).replace("\r", " ").replace("\n", " ")[:180]
                 raw = got.get(str(i), "")[:160].replace("\r", " ").replace("\n", " ")
                 last = "%s; модель: %r" % (e, raw)
                 bad.append(it)
+            else:
+                result[it.key] = restored
+                notes.pop(it.key, None)
         pending = bad
     if pending:
         if len(pending) > 1:
             mid = len(pending) // 2
             for half in (pending[:mid], pending[mid:]):
-                result.update(translate_batch(cfg, glossary, half, context, retries, failures))
+                half_notes = {it.key: notes[it.key] for it in half if it.key in notes}
+                result.update(translate_batch(
+                    cfg, glossary, half, context, retries, failures, notes=half_notes))
         else:
             failures.append((pending[0], last))
     return result

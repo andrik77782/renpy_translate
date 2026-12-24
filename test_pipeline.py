@@ -262,6 +262,38 @@ class Test(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "retries"):
             P.translate_batch({}, "", [item], [], 0, [])
 
+    def test_translate_batch_retry_includes_rejection_note(self):
+        items = [
+            P.Item("bad", "You imagined.", "narrator", 0, (0, 0), ""),
+            P.Item("good", "They walked.", "narrator", 1, (0, 0), ""),
+        ]
+        payloads = []
+
+        def fake_ask(_cfg, _glossary, payload):
+            payloads.append(payload)
+            if len(payloads) == 1:
+                return {"0": "Ти уявив.", "1": "Він йшов."}
+            return {"0": "Ти {ukg=уявив|уявила|уявили}."}
+
+        with mock.patch.object(P, "ask_llm", side_effect=fake_ask):
+            result = P.translate_batch({}, "", items, [], 2, [])
+        self.assertEqual(len(payloads), 2)
+        self.assertNotIn("note", payloads[0]["lines"][0])
+        self.assertNotIn("note", payloads[0]["lines"][1])
+        self.assertEqual(len(payloads[1]["lines"]), 1)
+        self.assertIn("родова форма", payloads[1]["lines"][0]["note"])
+        self.assertEqual(result["good"], "Він йшов.")
+
+    def test_equal_ukg_forms_are_collapsed(self):
+        source = "You lived."
+        tag = "{ukg=живеш|живеш|живеш}"
+        self.assertEqual(P.restore(tag, source, []), "живеш")
+        self.assertEqual(P.line_errors(source, tag), [])
+        with self.assertRaisesRegex(ValueError, "родова форма"):
+            P.restore("Ти {ukg=йшов|йшов|йшов}.", "You walked.", [])
+        different = "{ukg=бачив|бачила|бачило}"
+        self.assertEqual(P.restore(different, "You saw.", []), different)
+
     def test_translate_failure_reports_file_line_and_exits_nonzero(self):
         from types import SimpleNamespace
 
