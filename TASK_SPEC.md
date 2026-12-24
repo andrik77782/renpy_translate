@@ -1,3 +1,21 @@
+# TASK_SPEC — 2026-12-24 (фікс гонки stop_process_tree: уже завершений PID = успіх)
+
+## Контекст (живий прогін 09:25)
+Живий прогін `translate_with_mamay.py translate --only "Step 1/fall_ended/fall_end1.rpy" --force --limit 30` (ctx 8192) **не дійшов до перекладу**: `stop_original_server` спершу успішно вбив дерево Nemo (`taskkill PID 5896 /T /F` → SUCCESS для 9476, 23560, 9088, 5896), а потім повторно перевірив «surviving original-tree PID 5896» — процес уже мертвий, `taskkill` повернув exit 255 з текстом `There is no running instance of the task.`, а `ctypes` fallback `TerminateProcess` дав `OSError: [Errno 5]` (на вже завершеному процесі). Через це wrapper впав з RuntimeError, переклад не запустився (0 нових рядків), хоча restore Nemo відпрацював успішно (видиме вікно, health 200, статус loaded). Також це регресія: стара версія приймала `not found`/`не знайдено` як успіх, нова приймає лише returncode 0.
+
+## Що виправити в `translate_with_mamay.py`
+1. `stop_process_tree(pid)` (Windows): вважати завершений або неіснуючий процес **успіхом** (ідемпотентність):
+   - перед спробами вбивства перевірити, чи процес ще живий (напр., `OpenProcess(SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION)` + `WaitForSingleObject(handle, 0) == WAIT_OBJECT_0` або `GetExitCodeProcess != STILL_ACTIVE`; якщо `OpenProcess` повертає `ERROR_INVALID_PARAMETER (87)` — процес уже зник); якщо мертвий — залогувати `PID %s already exited` і повернутися успішно;
+   - `taskkill` з ненульовим кодом вважати успіхом, якщо в його виводі є `no running instance`/`not found`/`не знайдено` (регістронезалежно), або якщо після нього процес уже не живий;
+   - `ctypes` fallback: якщо `TerminateProcess` дав `OSError` (зокрема errno 5), але процес уже не живий (перевірити `process_alive(pid)`) — це успіх; якщо процес справді живий і зупинити не вдалося — і далі raise `RuntimeError` з деталями.
+2. `stop_original_server(...)`: не падати на «surviving» PID зі знімка, що вже завершився (обгорнути/оновити перевірку: list після першого `stop_process_tree` не повинен містити мертвих PID; якщо PID зник між знімком і перевіркою — це не помилка). Не змінювати семантику «вбиваємо лише ідентифіковане дерево оригіналу».
+3. GPU-free unit-тести в `test_mamay_handoff.py`:
+   - `stop_process_tree`: taskkill rc=255 + `There is no running instance of the task.` → повертає успіх (без винятку); taskkill fail + ctypes TerminateProcess OSError(5), але process_alive==False → успіх; process_alive==True і термінація не вдалася → RuntimeError; process_alive==False до спроби → успіх без taskkill/ctypes;
+   - `stop_original_server` зі знімком, де частина PID уже зникла, не кидає винятку і зупиняє решту;
+   - наявні 66 тестів не ламати (можна мокати нові хелпери).
+4. Перевірки: `python -m py_compile translate_with_mamay.py test_mamay_handoff.py`; `python -m unittest test_mamay_handoff.py test_pipeline.py` — усі OK.
+5. `LAB_LOG.md`: 1 короткий запис із фактом живої помилки (09:25, PID 5896, retcode 255/errno 5). Живі сервери/launcher 10107/10108 не чіпати (Nemo зараз працює на 10107, health 200); git commit/push не робити; `TASK_SPEC.md` не чіпати.
+
 # TASK_SPEC — 2026-12-24 (видиме вікно відновленого Nemo у restore_launcher)
 
 ## Мета

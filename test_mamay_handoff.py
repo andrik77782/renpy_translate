@@ -39,6 +39,7 @@ class TestMamayHandoff(unittest.TestCase):
 
     def test_taskkill_missing_pid_code_uses_fallback(self):
         with mock.patch.object(T.os, "name", "nt"), \
+                mock.patch.object(T, "process_alive", return_value=True), \
                 mock.patch.object(T.subprocess, "run",
                                   return_value=SimpleNamespace(returncode=128, stdout=None)), \
                 mock.patch.object(T, "_terminate_windows_process") as fallback, \
@@ -52,21 +53,67 @@ class TestMamayHandoff(unittest.TestCase):
             "Reason: There is no running instance of the task."
         )
         with mock.patch.object(T.os, "name", "nt"), \
+                mock.patch.object(T, "process_alive", return_value=True), \
                 mock.patch.object(T.subprocess, "run",
                                   return_value=SimpleNamespace(returncode=1, stdout=output)), \
                 mock.patch.object(T, "_terminate_windows_process") as fallback, \
                 mock.patch.object(T, "log"):
             T.stop_process_tree(1234)
-        fallback.assert_called_once_with(1234)
+        fallback.assert_not_called()
 
     def test_taskkill_crash_uses_ctypes_fallback(self):
         with mock.patch.object(T.os, "name", "nt"), \
+                mock.patch.object(T, "process_alive", return_value=True), \
                 mock.patch.object(T.subprocess, "run",
                                   return_value=SimpleNamespace(returncode=3221225794, stdout="crash")), \
                 mock.patch.object(T, "_terminate_windows_process") as fallback, \
                 mock.patch.object(T, "log"):
             T.stop_process_tree(4321)
         fallback.assert_called_once_with(4321)
+
+    def test_taskkill_no_running_instance_rc255_is_success(self):
+        output = "ERROR: There is no running instance of the task."
+        with mock.patch.object(T.os, "name", "nt"), \
+                mock.patch.object(T, "process_alive", return_value=True), \
+                mock.patch.object(T.subprocess, "run",
+                                  return_value=SimpleNamespace(returncode=255, stdout=output)) as run, \
+                mock.patch.object(T, "_terminate_windows_process") as fallback, \
+                mock.patch.object(T, "log"):
+            T.stop_process_tree(5896)
+        run.assert_called_once()
+        fallback.assert_not_called()
+
+    def test_ctypes_error_on_exited_pid_is_success(self):
+        with mock.patch.object(T.os, "name", "nt"), \
+                mock.patch.object(T, "process_alive", side_effect=[True, True, False]), \
+                mock.patch.object(T.subprocess, "run",
+                                  return_value=SimpleNamespace(returncode=1, stdout="failed")), \
+                mock.patch.object(T, "_terminate_windows_process",
+                                  side_effect=OSError(5, "Access is denied")) as fallback, \
+                mock.patch.object(T, "log"):
+            T.stop_process_tree(5896)
+        fallback.assert_called_once_with(5896)
+
+    def test_ctypes_error_on_live_pid_raises(self):
+        with mock.patch.object(T.os, "name", "nt"), \
+                mock.patch.object(T, "process_alive", return_value=True), \
+                mock.patch.object(T.subprocess, "run",
+                                  return_value=SimpleNamespace(returncode=1, stdout="failed")), \
+                mock.patch.object(T, "_terminate_windows_process",
+                                  side_effect=OSError(5, "Access is denied")), \
+                mock.patch.object(T, "log"):
+            with self.assertRaisesRegex(RuntimeError, "ctypes fallback failed"):
+                T.stop_process_tree(5896)
+
+    def test_already_exited_pid_skips_taskkill_and_ctypes(self):
+        with mock.patch.object(T.os, "name", "nt"), \
+                mock.patch.object(T, "process_alive", return_value=False), \
+                mock.patch.object(T.subprocess, "run") as run, \
+                mock.patch.object(T, "_terminate_windows_process") as fallback, \
+                mock.patch.object(T, "log"):
+            T.stop_process_tree(5896)
+        run.assert_not_called()
+        fallback.assert_not_called()
 
     def test_posix_stop_uses_sigkill(self):
         with mock.patch.object(T.os, "name", "posix"), \
@@ -172,6 +219,7 @@ class TestMamayHandoff(unittest.TestCase):
         with mock.patch.object(T, "listening_pids", return_value={101}), \
                 mock.patch.object(T, "read_processes",
                                   side_effect=[initial, survivors, [survivors[1]]]), \
+                mock.patch.object(T, "process_alive", return_value=True), \
                 mock.patch.object(T, "stop_process_tree") as kill, \
                 mock.patch.object(T, "wait_for_port_free"), \
                 mock.patch.object(T, "wait_for_vram_release"), \
@@ -179,6 +227,34 @@ class TestMamayHandoff(unittest.TestCase):
             stopped = T.stop_original_server(original)
         self.assertEqual(kill.call_args_list, [mock.call(100), mock.call(102)])
         self.assertEqual(stopped, [100, 101, 102])
+
+    def test_stop_original_server_ignores_exited_survivor_snapshot(self):
+        model = r"C:\models\nemo.basalt"
+        original = {"port": 10107, "host": "127.0.0.1", "model": model}
+        initial = [
+            {"ProcessId": 100, "ParentProcessId": 4, "Name": "basalt.exe",
+             "CommandLine": r"basalt.exe serve \"" + model + r"\" --port 10107"},
+            {"ProcessId": 101, "ParentProcessId": 100, "Name": "python.exe",
+             "CommandLine": r"python.exe -m serve.server --model \"" + model + r"\" --port 10107"},
+            {"ProcessId": 102, "ParentProcessId": 101, "Name": "python.exe",
+             "CommandLine": "python.exe exited-worker"},
+            {"ProcessId": 103, "ParentProcessId": 101, "Name": "python.exe",
+             "CommandLine": "python.exe live-worker"},
+        ]
+        current = [initial[2], initial[3], {
+            "ProcessId": 999, "ParentProcessId": 4, "Name": "python.exe",
+            "CommandLine": "python.exe unrelated",
+        }]
+        with mock.patch.object(T, "listening_pids", return_value={101}), \
+                mock.patch.object(T, "read_processes", side_effect=[initial, current]), \
+                mock.patch.object(T, "process_alive", side_effect=lambda pid: pid != 102), \
+                mock.patch.object(T, "stop_process_tree") as kill, \
+                mock.patch.object(T, "wait_for_port_free"), \
+                mock.patch.object(T, "wait_for_vram_release"), \
+                mock.patch.object(T, "log"):
+            stopped = T.stop_original_server(original)
+        self.assertEqual(kill.call_args_list, [mock.call(100), mock.call(103)])
+        self.assertEqual(stopped, [100, 101, 102, 103])
 
     def test_vram_preflight_checks_gguf_and_fails_before_handoff(self):
         with tempfile.TemporaryDirectory() as directory:

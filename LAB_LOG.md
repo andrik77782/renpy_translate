@@ -57,3 +57,6 @@ validate exit 0 — errors 0, empty 48595; scan --only "Step 1/*" exit 0 — 214
 2026-12-24 Видиме вікно відновленого Nemo: start_restore_launcher на Windows тепер через cmd /c start із видимим внутрішнім cmd, < nul і DEVNULL лише для зовнішнього wrapper; POSIX-поведінка без змін.
 Змінені translate_with_mamay.py, test_mamay_handoff.py; GPU-free fake .bat підтвердив виконання й вихід pause, початкова помилка quoting шляху з пробілом виправлена; живі 10107/10108 не запускали/не зупиняли, TASK_SPEC.md не чіпали, commit/push не робили.
 Перевірки OK (system Python): py_compile translate_with_mamay.py test_mamay_handoff.py — exit 0; python -m unittest test_mamay_handoff.py test_pipeline.py — 66 тестів OK. Статус: OK.
+2026-12-24 Фікс гонки stop_process_tree: живий 09:25 PID 5896 після успішного taskkill /T /F отримав rc=255 "There is no running instance of the task." і ctypes OSError errno 5; додано process_alive, ідемпотентні stop_process_tree/stop_original_server.
+Змінені translate_with_mamay.py, test_mamay_handoff.py; додано 5 GPU-free regression-тестів; живі сервери/launcher 10107/10108 не чіпали, TASK_SPEC.md не чіпали, commit/push не робили.
+Перевірки OK (system Python): python -m py_compile translate_with_mamay.py test_mamay_handoff.py; python -m unittest test_mamay_handoff.py test_pipeline.py — 71 тест OK. Статус: OK.

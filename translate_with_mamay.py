@@ -494,6 +494,53 @@ def read_processes():
     return payload or []
 
 
+def process_alive(pid):
+    """Return whether a PID still exists and has not exited."""
+    pid = int(pid)
+    if os.name != "nt" or not hasattr(ctypes, "WinDLL"):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError as exc:
+            if exc.errno == 3:  # ESRCH
+                return False
+            raise
+        return True
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    open_process = kernel32.OpenProcess
+    open_process.argtypes = [ctypes.c_uint, ctypes.c_int, ctypes.c_uint]
+    open_process.restype = ctypes.c_void_p
+    # SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION is sufficient to wait
+    # for process exit without requiring a full process query handle.
+    handle = open_process(0x00100000 | 0x00001000, False, pid)
+    if not handle:
+        error = ctypes.get_last_error()
+        if error == 87:  # ERROR_INVALID_PARAMETER: the PID is gone.
+            return False
+        # Inspection can be denied for a live protected process.  Let
+        # taskkill/ctypes decide instead of skipping the cleanup.
+        return True
+    try:
+        wait = kernel32.WaitForSingleObject
+        wait.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        wait.restype = ctypes.c_uint
+        result = wait(handle, 0)
+        if result == 0:  # WAIT_OBJECT_0
+            return False
+        # WAIT_TIMEOUT, WAIT_FAILED and unknown results conservatively mean
+        # that the process may still be alive and should be terminated.
+        return True
+    finally:
+        close_handle = kernel32.CloseHandle
+        close_handle.argtypes = [ctypes.c_void_p]
+        close_handle.restype = ctypes.c_int
+        close_handle(handle)
+
+
 def _terminate_windows_process(pid):
     """Terminate one Windows process without relying on taskkill's exit code."""
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -531,6 +578,14 @@ def stop_process_tree(pid):
             raise RuntimeError("os.kill PID %s failed: %s" % (pid, exc)) from exc
         return
 
+    try:
+        if not process_alive(pid):
+            log("PID %s already exited" % pid)
+            return
+    except Exception as exc:
+        # A failed liveness probe must not prevent taskkill from doing its job.
+        log("process_alive PID %s failed; trying taskkill: %s" % (pid, exc))
+
     task_error = ""
     try:
         # A temporary file keeps taskkill output away from wrapper std handles.
@@ -541,19 +596,35 @@ def stop_process_tree(pid):
             )
             stream.seek(0)
             output = stream.read().strip()
-        captured = getattr(result, "stdout", None)
-        if not output and captured:
-            output = captured.decode("utf-8", "replace").strip() if isinstance(captured, bytes) else str(captured).strip()
+        for captured in (getattr(result, "stdout", None), getattr(result, "stderr", None)):
+            if not output and captured:
+                output = captured.decode("utf-8", "replace").strip() if isinstance(captured, bytes) else str(captured).strip()
         if result.returncode == 0:
             log("taskkill PID %s: %s" % (pid, output))
             return
         task_error = "exit code %s: %s" % (result.returncode, output)
+        lowered = output.casefold()
+        if any(marker in lowered for marker in ("no running instance", "not found", "не знайдено")):
+            log("taskkill PID %s: %s" % (pid, output))
+            return
+        if not process_alive(pid):
+            log("PID %s already exited after taskkill: %s" % (pid, output))
+            return
     except Exception as exc:
         task_error = "%s: %s" % (type(exc).__name__, exc)
 
     try:
         _terminate_windows_process(pid)
     except Exception as exc:
+        try:
+            alive = process_alive(pid)
+        except Exception as alive_exc:
+            raise RuntimeError("taskkill PID %s failed: %s; ctypes fallback failed: %s; "
+                               "process_alive failed: %s"
+                               % (pid, task_error, exc, alive_exc)) from exc
+        if not alive:
+            log("PID %s already exited; ctypes fallback failed: %s" % (pid, exc))
+            return
         raise RuntimeError("taskkill PID %s failed: %s; ctypes fallback failed: %s"
                            % (pid, task_error, exc)) from exc
     log("taskkill PID %s failed; ctypes fallback terminated PID %s: %s"
@@ -749,6 +820,15 @@ def stop_original_server(original, state=None):
             if live is None:
                 pending.remove(pid)
                 continue
+            try:
+                alive = process_alive(pid)
+            except Exception as exc:
+                log("process_alive original-tree PID %s failed: %s" % (pid, exc))
+                alive = True
+            if not alive:
+                log("original-tree PID %s already exited" % pid)
+                pending.remove(pid)
+                continue
             previous = by_pid[pid]
             if (str(live.get("Name", "")).casefold() != str(previous.get("Name", "")).casefold()
                     or str(live.get("CommandLine") or "") != str(previous.get("CommandLine") or "")):
@@ -760,7 +840,16 @@ def stop_original_server(original, state=None):
             break
         pid = survivors[0]
         log("stopping surviving original-tree PID %s" % pid)
-        stop_process_tree(pid)
+        try:
+            stop_process_tree(pid)
+        except Exception as exc:
+            try:
+                alive = process_alive(pid)
+            except Exception:
+                alive = True
+            if alive:
+                raise
+            log("original-tree PID %s exited during stop: %s" % (pid, exc))
         pending.remove(pid)
     wait_for_port_free(original["host"], port, original.get("stop_timeout", 60))
     # Include descendants such as basalt --serve even when their command line
