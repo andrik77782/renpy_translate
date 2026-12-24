@@ -1,3 +1,16 @@
+# TASK_SPEC — 2026-12-24 (пробний batch_size=40, --limit 80 на Nemo)
+
+## Мета
+Перевірити, чи великий батч дає приріст швидкості й стабільність (JSON/валідація), перед запуском Step 1 чанками.
+
+## Кроки
+1. У локальному `config.json` (gitignored) змінити лише `batch_size`: 20 → 40. `llm` і `mamay` не чіпати. Cache fingerprint від batch_size не залежить, старі 60 рядків мають лишитися.
+2. Переконатися, що Nemo слухає 10107 (якщо ні — підняти `C:\basalt090\start_basalt_10107.bat` від'єднано з DEVNULL, як раніше, чекати /health + /v1/models до 300 с).
+3. Виконати `python pipeline.py translate --only "Step 1/*" --limit 80` (без `--force`, system Python, cwd D:\llm\renpy_translate). Зафіксувати exit code, загальний час, час кожного батчу з рядків прогресу (`min(i+size,...)/80`), кількість `НЕ ПЕРЕКЛАДЕНО` і будь-які retry-помилки в stdout. Якщо батч 40 часто падає у split/retry — зафіксувати це (це головний критерій: прийнятний batch чи ні).
+4. Показати 8–10 нових пар «оригінал → переклад» (скорочено довгі) — звернути увагу на природність, кальки, обірвані фрази (`Цю почісав місце…`).
+5. Виконати `python pipeline.py validate` (exit 0, errors 0) і `python pipeline.py scan --only "Step 1/*"` (скільки перекладено).
+6. LAB_LOG.md: 1 короткий запис (batch, час/батч, failures, errors). Не робити git commit/push; Nemo не зупиняти; Mamay/build/force/GUI не запускати; код не змінювати.
+
 # TASK_SPEC — 2026-12-24 (якість промпта/глосарія + замір швидкості batch_size=20)
 
 ## Контекст
