@@ -418,6 +418,39 @@ class Test(unittest.TestCase):
                 self.assertEqual(P.line_errors(source, uk), [])
         self.assertEqual(P.slash_gender("Він рад/рада"), "рад/рада")
 
+    def test_player_formal(self):
+        source = ("You were simply walking alongside them. Your own two feet were your only way around the world. "
+                  "Unless [opal.name!c] could drive you somewhere.")
+        current = ("Ви просто йшли поруч із ними. Ваші власні дві ноги були єдиним способом пересуватися світом. "
+                   "Хіба що [opal.name!c] міг би вас кудись відвезти.")
+        self.assertEqual(P.player_formal(current, source, "narrator"), "ви")
+        self.assertTrue(any("звертання «ви»" in error
+                            for error in P.line_errors(source, current, speaker="narrator")))
+
+        plural_source = ("Riding meant {if=s1end.using_wheels}you'd{else}someone could{/else} get into a heated building again sooner, "
+                         "and pumping one or two legs as hard as {if=s1end.using_wheels}you three{else}they{/else} could protected "
+                         "{if=s1end.using_wheels}yourselves{else}Tamarack and Qiu{/else} from turning into popsicles stuck on the side of the street.")
+        plural_current = ("Їхати означало {if=s1end.using_wheels}ви б{else}хтось міг{/else} швидше потрапити в тепле приміщення, "
+                          "і напружувати одну чи дві ноги так сильно, як {if=s1end.using_wheels}ви троє{else}вони{/else} могли, "
+                          "захищало {if=s1end.using_wheels}вас{else}Тамарак і Цю{/else} від перетворення на бурульки, "
+                          "що застрягли на узбіччі вулиці.")
+        self.assertIsNone(P.player_formal(plural_current, plural_source, "narrator"))
+        self.assertFalse(any("замість «ти»" in error
+                             for error in P.line_errors(plural_source, plural_current, speaker="narrator")))
+
+        for speaker in ("tam", None):
+            with self.subTest(speaker=speaker):
+                self.assertIsNone(P.player_formal("Ви йшли.", "You walked.", speaker))
+                self.assertEqual(P.line_errors("You walked.", "Ви йшли.", speaker=speaker), [])
+        self.assertIsNone(P.player_formal("Ви йшли.", "They walked.", "narrator"))
+        self.assertEqual(P.line_errors("They walked.", "Ви йшли.", speaker="narrator"), [])
+
+    def test_player_formal_restore(self):
+        source = "For a moment, you imagined what it might have been like..."
+        _, tokens = P.protect(source)
+        with self.assertRaisesRegex(ValueError, "звертання «ви» до гравця замість «ти»"):
+            P.restore("На мить ви уявили…", source, tokens, speaker="narrator")
+
     def test_gender_skip_restore(self):
         source = "You're here again."
         _, tokens = P.protect(source)

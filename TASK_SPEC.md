@@ -1,3 +1,29 @@
+# TASK_SPEC — 2026-12-24 (живий прогін ctx 8192: Mamay перейшов на «ви» — правило + валідатор)
+
+## Контекст (живий прогін 09:34–09:40, EXIT=0)
+Mamay Q4_K_M `-c 8192 -ngl 50` переклав 30 рядків за 328 s (3 запити: 3403→2212 tok 202.6 s; 3257→946 tok 85.9 s; 2761→328 tok 29.1 s; 0 truncations; 10.9–11.2 t/s), restore Nemo у видимому вікні OK, validate errors 0. Але якість гірша: після правила «never slash → {ukg}» модель **10+ разів звертається до гравця як «ви/вам/вас/ваші»** («Ви просто йшли поруч…», «На мить ви уявили…», «Ви бачили його ще до її», «Ви не могли згадати…»), жодного `{ukg=…}` не з'явилося — вона оминає роди через множину «ви». Валідатор цього не ловить (слешів нема, `untagged_gender` бачить лише однину). Плюс дрібні граматичні ляпи («Це був наліпка», «вуличці», дубль «знову» в id 16). Усе GPU-free: правимо промпт і валідатор, потім архітектор перезапустить живий прогін.
+
+## Кроки
+1. `pipeline.py` `SYSTEM`: замінити рядок `- Address the player as «ти» (not «ви»), per the glossary.` на сильніше правило (можна кілька рядків):
+   - `- The player character is always addressed as «ти» (second person singular, informal): never «ви», «вас», «вам», «ваші». Only a child speaking politely to an unfamiliar adult may use «ви» (see glossary).`
+   - `- Never dodge gendered forms by switching to «ви» or plural; for the player use {ukg=masculine|feminine|neutral}.`
+   `GENDER_SYSTEM` і решту правил не чіпати.
+2. Новий helper `player_formal(text, source, speaker)` у `pipeline.py`: повертає знайдене «ви-слово» або `None`.
+   - Спрацьовує лише коли `speaker` (casefold) == `"narrator"` (`restore`/`line_errors` без переданого `speaker` — не спрацьовує).
+   - У `text` прибрати `{...}`-теги (як у `slash_gender`), шукати цілі слова (нижній регістр, українська межа слова): `ви`, `вас`, `вам`, `вами`, `ваш`, `ваша`, `ваше`, `ваші`, `вашої`, `вашій`, `вашого`, `вашому`, `вашим`, `вашими`, `вашому`, `ваше` тощо (регулярка на основу `ваш\w*` + окремі займенники).
+   - Спрацьовує лише якщо в `source` є англійське `you` (`\byou(?:r|rs|rself|rselves)?\b`, casefold) і **немає** множинних маркерів: `you three`, `you two`, `you four`, `you both`, `both of you`, `you all`, `you guys`, `you kids`, `you children`, `yourselves`, `each of you`, `all of you`. (Тоді лінія на кшталт id 17 із `you three/yourselves` і «вас/ви троє» — не помилка.)
+   - Повертає перше знайдене слово.
+3. `restore(translated, source, tokens, cfg=None, speaker=None)`: якщо `gender_enabled(cfg)` і `speaker` передано — `player_formal` → `raise ValueError("звертання «%s» до гравця замість «ти»" % word)`. `line_errors(source, current, cfg=None, speaker=None)` додає відповідну помилку. Оновити виклики: `translate_batch` → `restore(..., cfg, it.speaker)`; перевірка кешу в `cmd_translate` → `line_errors(it.source, cached, cfg, it.speaker)`; `cmd_check_files` → `line_errors(it.source, it.current, cfg, it.speaker)`.
+4. Unit-тести в `test_pipeline.py` на реальних рядках:
+   - narrator + source «You were simply walking alongside them…» + «Ви просто йшли поруч із ними…» → помилка/відмова restore;
+   - id 17 source з `you three`/`yourselves` + «…як {if=…}ви троє{else}вони{/if}… вас…» → НЕ помилка;
+   - `speaker="tam"` + «ви» → НЕ помилка; `speaker=None` → НЕ помилка;
+   - narrator + source без `you` + «ви» → НЕ помилка;
+   - `restore(..., speaker="narrator")` відхиляє «На мить ви уявили…».
+   Наявні 71 тест не ламати.
+5. Перевірки: `python -m py_compile pipeline.py test_pipeline.py`; `python -m unittest test_pipeline.py test_mamay_handoff.py` — усі OK. `python pipeline.py validate` (GPU-free) тепер очікувано покаже нові помилки «ви» у поточних 30 рядках `fall_end1.rpy` (це підтвердження детектора; рядки не перекладати, файл не редагувати).
+6. `LAB_LOG.md`: 1 короткий запис. Живі сервери 10107/10108 не чіпати; git commit/push не робити; `TASK_SPEC.md` не чіпати.
+
 # TASK_SPEC — 2026-12-24 (фікс гонки stop_process_tree: уже завершений PID = успіх)
 
 ## Контекст (живий прогін 09:25)

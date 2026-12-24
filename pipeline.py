@@ -430,11 +430,31 @@ def slash_gender(text):
     return None
 
 
+FORMAL_PLAYER = re.compile(
+    r"(?<!\w)(?:ви|вас|вам|вами|ваш\w*)(?!\w)", re.IGNORECASE)
+FORMAL_PLURAL = re.compile(
+    r"\b(?:you three|you two|you four|you both|both of you|you all|you guys|"
+    r"you kids|you children|yourselves|each of you|all of you)\b", re.IGNORECASE)
+FORMAL_YOU = re.compile(r"\byou(?:r|rs|rself|rselves)?\b", re.IGNORECASE)
+
+
+def player_formal(text, source, speaker):
+    """Return the first formal/plural «ви»-word addressed to the player, or None."""
+    if not speaker or speaker.casefold() != "narrator":
+        return None
+    folded_source = source.casefold()
+    if not FORMAL_YOU.search(folded_source) or FORMAL_PLURAL.search(folded_source):
+        return None
+    plain = re.sub(r"\{[^{}]*\}", " ", text)
+    match = FORMAL_PLAYER.search(plain.casefold())
+    return match.group(0) if match else None
+
+
 COND = re.compile(r"\{/?(?:if|elif|else)\b[^{}]*\}")
 GLUED = re.compile(r"[^\W\d_](?:\{/?(?:if|elif|else)\b[^{}]*\})+(?=[^\W\d_])")
 
 
-def restore(translated, source, tokens, cfg=None):
+def restore(translated, source, tokens, cfg=None, speaker=None):
     """Return escaped Ren'Py text, or raise ValueError."""
     if not translated.strip():
         raise ValueError("порожній переклад")
@@ -468,6 +488,9 @@ def restore(translated, source, tokens, cfg=None):
         slashed = slash_gender(text)
         if slashed:
             raise ValueError("родова форма через слеш «%s» замість {ukg=...}" % slashed)
+        formal = player_formal(text, source, speaker)
+        if formal:
+            raise ValueError("звертання «%s» до гравця замість «ти»" % formal)
         leaked = untagged_gender(text)
         if leaked:
             raise ValueError("родова форма «%s» без {ukg=...}" % leaked)
@@ -514,7 +537,8 @@ Rules:
 - Placeholders listed in "optional" stand for English pronouns, verbs or gendered words. Leave them out and write proper Ukrainian instead.
 - "conditions" shows placeholders that switch text on and off. Every combination of branches must read as a correct sentence, with spaces and punctuation in the right places.
 - Never write masculine/feminine alternatives with a slash like "йшов/йшла"; for the player use {ukg=masculine|feminine|neutral}.
-- Address the player as «ти» (not «ви»), per the glossary.
+- The player character is always addressed as «ти» (second person singular, informal): never «ви», «вас», «вам», «ваші». Only a child speaking politely to an unfamiliar adult may use «ви» (see glossary).
+- Never dodge gendered forms by switching to «ви» or plural; for the player use {ukg=masculine|feminine|neutral}.
 - For "conditions": every branch combination must read as a grammatical Ukrainian sentence. If a branch is an English article (a/an/the) or has no natural Ukrainian equivalent, leave that branch empty or restructure the sentence; never leave a stray single letter like "а" in a branch.
 - Apart from source placeholders and Ren'Py tags, do not add square brackets, curly braces or backslashes. Use «» for quotations.
 - Write natural Ukrainian without English calques or English word order; "was with his bike" → "приїхав зі своїм велосипедом", not "був із велосипедом".
@@ -639,7 +663,7 @@ def translate_batch(cfg, glossary, batch, context, retries, failures):
         bad = []
         for i, it in enumerate(pending):
             try:
-                result[it.key] = restore(got[str(i)], it.source, masks[str(i)], cfg)
+                result[it.key] = restore(got[str(i)], it.source, masks[str(i)], cfg, it.speaker)
             except ValueError as e:
                 raw = got.get(str(i), "")[:160].replace("\r", " ").replace("\n", " ")
                 last = "%s; модель: %r" % (e, raw)
@@ -698,7 +722,7 @@ def cmd_translate(cfg, args):
             hits = {}
             for it in todo:
                 cached = cache.get((fingerprint, it.key))
-                if cached is not None and not line_errors(it.source, cached, cfg):
+                if cached is not None and not line_errors(it.source, cached, cfg, it.speaker):
                     hits[it.key] = cached
             values.update(hits)
             todo = [it for it in todo if it.key not in hits]
@@ -794,7 +818,7 @@ def write_extras(cfg):
 
 
 # ---------- 6. validation and packaging ----------
-def line_errors(source, current, cfg=None):
+def line_errors(source, current, cfg=None, speaker=None):
     if current in ("", source):
         return []
     errors = []
@@ -802,6 +826,9 @@ def line_errors(source, current, cfg=None):
         slashed = slash_gender(current)
         if slashed is not None:
             errors.append("родова форма через слеш «%s» замість {ukg=...}: %s" % (slashed, current))
+        formal = player_formal(current, source, speaker)
+        if formal is not None:
+            errors.append("звертання «%s» до гравця замість «ти»: %s" % (formal, current))
         leaked = untagged_gender(current)
         if leaked is not None:
             errors.append("родова форма «%s» без {ukg=...}: %s" % (leaked, current))
@@ -829,7 +856,7 @@ def check_files(cfg):
                 empty += 1
                 continue
             errors.extend("%s:%d: %s" % (rel, it.line + 1, error)
-                          for error in line_errors(it.source, it.current, cfg))
+                          for error in line_errors(it.source, it.current, cfg, it.speaker))
     return errors, empty
 
 
