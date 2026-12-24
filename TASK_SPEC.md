@@ -1,3 +1,47 @@
+# TASK_SPEC — 2026-12-24 (GPU-free фікс множинного «ви» у fall_end1)
+
+## Контекст
+Після порівняння локальних моделей залишився один валідаторний помилка: `Step 1/fall_ended/fall_end1.rpy:13`. Англійський source — «three very different people … you'd be going the same way», тому українське «ви» є lawful plural, а не помилкою звертання до гравця на «ви». Схожий рядок у тому ж файлі також є множинним. Не змінювати переклад .rpy вручну.
+
+## Завдання `@coder` (лише GPU-free)
+1. У `pipeline.py` найменшим зміненням `FORMAL_PLURAL` навчи `player_formal` не відхиляти множинний антецедент `two|three|four|five … people` у тій самій репліці разом із `you`/`you'd`. Не розширювати детектор на інші мови чи інші функції без потреби; existing singular control має далі відхилятися.
+2. У `test_pipeline.py` додай regression-тести на обох реальних рядках із `fall_end1.rpy` (id `fall_end1_824b3bd6` і наступний подібний `fall_end1_c5f4e8f5`): `player_formal(...) is None` і `line_errors(...) == []` для narrator. Перенеси відповідні очікування з `test_player_formal_real_singular_lines`, залишивши третій рядок із «What had you done…» як контроль справжнього «ви».
+3. Не змінювати `config.json`, `glossary.json`, `.rpy`, `cache/translations.jsonl`, живі сервери 10107/10108/10109. Не запускати живий переклад, Mamay, lint/build чи GUI. Commit/push не робити; `TASK_SPEC.md` не чіпати.
+4. Запусти system Python: `python -m py_compile pipeline.py test_pipeline.py`; `python -m unittest test_pipeline.py test_gemini_pool.py test_mamay_handoff.py`. Поверни стислий звіт із кількістю тестів і змінами.
+# TASK_SPEC — 2026-12-24 (Gemma 10109: окремий sequential probe, без Mamay)
+
+## Уточнення
+Попереднє ТЗ скасовано. `translate_with_mamay.py` і Mamay GGUF на порту `10108` не використовуються для цього експерименту: потрібна лише інша локальна модель **Gemma 4 26B A4B Ultra Uncensored на `10109`**.
+
+## Завдання `@coder`
+1. Не змінювати production code, `config.json`, `.rpy`, `cache/translations.jsonl`, `glossary.json` і Mamay-конфіг. Тимчасовий script створювати через shell поза проєктом.
+2. Послідовно зупинити лише ідентифіковане дерево Nemo `10107`; не вбивати unrelated Python і не чіпати Mamay `10108`.
+3. Запустити `C:\\basalt090\\start_basalt_10109.bat` у видимому вікні, дочекатися health/models Gemma на `10109`.
+4. Виконати той самий 4-рядковий payload із тимчасового `local_model_compare_probe.py`, але лише через `.mamay-config-gemma-compare.json`; зберегти `logs/local_model_compare_gemma_alone.json` окремо.
+5. У `finally` зупинити лише Gemma `10109`, відновити Nemo через `C:\\basalt090\\start_basalt_10107.bat` і перевірити `/v1/models` на `10107`.
+6. Поверни стислий звіт українською: elapsed, успішні/невалідні рядки, помилки, шлях до звіту й підтвердження restore Nemo. Commit/push не роби; TASK_SPEC.md не чіпай.
+# TASK_SPEC — 2026-12-24 (послідовний локальний хендофф для Gemma)
+
+## Контекст
+Ручний probe не є основним хендоффом; спроба архітектора створити тимчасовий скрипт через `tools.write` отримала `Permission denied: edit`. Перший спільний probe показав: Nemo 10107 тримає VRAM, тому Gemma 10109 отримала 503. Потрібен послідовний experimental runner за зразком `translate_with_mamay.py`: зупинити лише ідентифіковане дерево Nemo, запустити Gemma, wykonати probe, у `finally` зупинити Gemma й відновити Nemo.
+
+## Завдання `@coder`
+1. Не змінювати production code, `config.json`, `.rpy`, `cache/translations.jsonl` і `glossary.json`. Можна створити лише тимчасовий experimental script поза проєктом (через shell, якщо `tools.write` недоступний) та gitignored report у `logs/`.
+2. Використати існуючі безпечні функції `translate_with_mamay.py` (`stop_original_server`, `wait_for_server`, `start_restore_launcher` та інші), конфіг `mamay.original` із `config.json`. Не вбивати unrelated Python.
+3. Послідовно: зупинити Nemo 10107; переконатися, що порт 10107 вільний і VRAM звільнено; запустити `C:\\basalt090\\start_basalt_10109.bat` у видимому вікні (або використати вже запущений Gemma-сервер, але не тримати Nemo одночасно); дочекатися health/models на 10109.
+4. Виконати той самий 4-рядковий payload, що в `C:\\Users\\andri\\AppData\\Local\\Temp\\opencode\\local_model_compare_probe.py`, але лише для Gemma `.mamay-config-gemma-compare.json`; зберегти окремий звіт `logs/local_model_compare_gemma_alone.json`, не перезаписуючи попередній `local_model_compare.json`.
+5. У `finally` зупинити лише ідентифіковане дерево Gemma 10109, відновити Nemo через `mamay.original.restore_launcher` і перевірити `/v1/models` на 10107. Після завершення має працювати лише Nemo.
+6. Поверни стислий звіт українською: elapsed, успішні/невалідні рядки, помилки, шлях до звіту і підтвердження відновлення Nemo. Коміт/push не роби; TASK_SPEC.md не чіпай.
+# TASK_SPEC — 2026-12-24 (порівняння двох локальних моделей)
+
+## Завдання
+Gemini Free Tier денна квота вичерпана. Локальний Nemo на `127.0.0.1:10107` і новий launcher `C:\basalt090\start_basalt_10109.bat` (Gemma 4 26B A4B Ultra Uncensored, alias `gemma4-un`, порт `10109`) обидва відповідають. Потрібен контрольований quality/speed probe без зміни перекладів проєкту.
+
+## Кроки `@coder`
+1. Створи два gitignored-конфіги на основі `config.json`: `.mamay-config-nemo-compare.json` і `.mamay-config-gemma-compare.json`. Збережи шляхи, кеш, glossary і всі інші налаштування; зміни лише `llm.base_url`, `llm.model`, а для порівняння встанови однакові `temperature=0.3`, `retries=2`, `json_schema=false`, `extra_body={}`, `min_interval_seconds=0`, `timeout=1800`. Не змінюй `config.json`.
+2. У тимчасовому скрипті поза проєктом візьми однакові перші 4 неперекладені translatable-рядки з `workspace/game/tl/ukrainian/Step 1/prologue5b.rpy` (очікувані початкові рядки 3157, 3283, 3421, 3445). Для обох моделей побудуй identical payload через `pipeline.protect` із тим самим `glossary.json`, context і speaker; викликай `pipeline.ask_llm`, потім `restore`/`line_errors`. Не записуй у `.rpy` і `cache/translations.jsonl`.
+3. Запиши JSON-звіт `logs/local_model_compare.json`: для кожної моделі — base_url/model, elapsed seconds, raw translations, restored translations, validation errors, exceptions. Запусти probe послідовно Nemo → Gemma; серверів не зупиняй і не перезапускай.
+4. Поверни стислий звіт українською: швидкість, кількість успішних/невалідних рядків і шлях до звіту. Не редагуй code/tests/.rpy/glossary, не запускай unit tests/validate/build, commit/push не роби; TASK_SPEC.md не чіпай.
 # TASK_SPEC — 2026-12-24 (живий pool: 503 і хибні «ви»)
 
 ## Контекст

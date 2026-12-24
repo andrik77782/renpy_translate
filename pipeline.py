@@ -456,7 +456,8 @@ FORMAL_PLAYER = re.compile(
     r"(?<!\w)(?:ви|вас|вам|вами|ваш\w*)(?!\w)", re.IGNORECASE)
 VAR_PLACEHOLDER = re.compile(r"\[(?:[^\[\]]|\[[^\[\]]*\])*\]")
 FORMAL_PLURAL = re.compile(
-    r"\b(?:you\s+(?:and\s+\w+|two|three|four|five|both|all|guys|kids|children|people)|"
+    r"\b(?:(?:two|three|four|five)(?:\s+\w+)*\s+people|"
+    r"you\s+(?:and\s+\w+|two|three|four|five|both|all|guys|kids|children|people)|"
     r"\w+\s+and\s+you|of\s+you|yourselves|"
     r"your\s+(?:group|family|parents|friends|class|team|folks))\b",
     re.IGNORECASE)

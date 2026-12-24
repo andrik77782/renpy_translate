@@ -617,16 +617,26 @@ class Test(unittest.TestCase):
                 self.assertIsNone(P.player_formal(current, source, "narrator"))
                 self.assertEqual(P.line_errors(source, current, None, "narrator"), [])
 
-    def test_player_formal_real_singular_lines(self):
+    def test_player_formal_plural_fall_end1_real_lines(self):
         rows = (
             (
+                "fall_end1_824b3bd6",
                 "It wasn't unusual for three very different people to leave at the exact same time. Obviously, you'd be going the same way.",
                 "Не було нічого незвичайного в тому, що троє дуже різних людей вирушили додому одночасно. Звісно, ви йшли тим самим шляхом.",
             ),
             (
+                "fall_end1_c5f4e8f5",
                 "It was one of those unusual afternoons where three very different people left at the exact same time, and obviously you'd be going the same way.",
                 "Був один із тих незвичайних днів, коли троє дуже різних людей вирушили додому одночасно, і, звісно, ви йшли тим самим шляхом.",
             ),
+        )
+        for key, source, current in rows:
+            with self.subTest(key=key):
+                self.assertIsNone(P.player_formal(current, source, "narrator"))
+                self.assertEqual(P.line_errors(source, current, None, "narrator"), [])
+
+    def test_player_formal_real_singular_lines(self):
+        rows = (
             (
                 "What had you done for that many weeks?! You couldn't remember a lot of specifics off the top of your head. It mushed together into flashes of a classroom, a bedroom, and {if=prologue.forest_opinion=='like'}forest paths{else}sidewalks{/else}.",
                 "Що ви робили стільки тижнів?! Ви не могли згадати багато конкретики з голови. Все злилося в спогади про клас, спальню і {if=prologue.forest_opinion=='like'}лісові стежки{else}тротуари{/else}.",
