@@ -48,3 +48,6 @@ validate exit 0 — errors 0, empty 48875; scan --only "Step 1/*" exit 0 — р�
 Тимчасові helper/wrapper: початкові SyntaxError/TypeError у dump_new_pairs_80.py усунуто; wrapper exit 1 через OSError(22) при записі temp log після завершення pipeline; код pipeline не змінювався.
 validate exit 0 — errors 0, empty 48795; scan --only "Step 1/*" exit 0 — рядків 21490, перекладено 140.
 Статус: OK для живого прогону й validate/scan; GPU-free тести не запускалися, якість нових перекладів потребує редакторської перевірки. Nemo не зупиняли; Mamay/build/force/GUI не запускали; commit/push не робили.
+2026-12-24 Step 1 --limit 200, batch_size=40 на Nemo 10107: translate без --force exit 0, 1233.105 s; батчі 575.410 / 278.801 / 82.835 / 68.146 / 227.891 s (40/200…200/200), failures/НЕ ПЕРЕКЛАДЕНО/retry 0; cache 340 рядків.
+validate exit 0 — errors 0, empty 48595; scan --only "Step 1/*" exit 0 — 21490 рядків, перекладено 340. Нові 200: line_errors 0, {ukg=...} 0; видимі кальки/неточності потребують редакторської перевірки.
+Статус: OK для живого прогону й validate/scan; код не змінювався, Nemo не зупиняли; Mamay/build/force/GUI не запускали; commit/push не робили.
