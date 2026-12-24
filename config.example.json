@@ -1,13 +1,29 @@
 {
-    "game_dir": "workspace/game",
+    "game_dir": "PATH/TO/STEAM/GAME_ROOT",
     "sdk_dir": "renpy-sdk",
-    "unrpyc": "tools/unrpyc-master/unrpyc.py",
+    "unrpyc": "tools/unrpyc/unrpyc.py",
     "workspace": "workspace",
     "cache": "cache/translations.jsonl",
     "glossary": "glossary.json",
     "fonts_dir": "assets/fonts",
     "build_dir": "build",
+    "renpy_timeout": 1800,
     "test_game_dir": "",
+    "replaceable": [
+        "they", "them", "their", "theirs", "themself", "they_re", "they_ve",
+        "are", "were", "have", "havent", "arent", "do", "dont", "s", "es",
+        "Mx", "child", "kid", "sibling", "parent", "grandparent", "guy_gal",
+        "aleck", "fancy", "lovely", "servant", "noble", "deity", "milky",
+        "highborn", "wo_man", "bridegroom", "ruler", "p.they", "p.them",
+        "p.their", "p.theirs", "p.themself", "p.they_re", "p.they_ve",
+        "p.child", "p.kid", "p.Mx"
+    ],
+    "gender": {
+        "enabled": true,
+        "pronoun_variable": "pronoun",
+        "masculine_values": ["he/him"],
+        "feminine_values": ["she/her"]
+    },
     "keep_fonts": [
         "*icon*",
         "*awesome*"
@@ -37,6 +53,7 @@
         "context": 32768,
         "gpu_layers": 999,
         "parallel": 1,
+        "json_schema": false,
         "startup_timeout": 300,
         "smoke_timeout": 120,
         "request_timeout": 1800,

@@ -23,7 +23,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_CONFIG = ROOT / "config.json"
-DEFAULT_PIPELINE_ARGS = ["translate", "--only", "Step 1/*", "--limit", "200", "--force"]
+DEFAULT_PIPELINE_ARGS = ["translate", "--only", "Step 1/*", "--limit", "200"]
 DEFAULT_PIPELINE_TIMEOUT = 21600
 
 
@@ -136,11 +136,14 @@ def make_temp_config(cfg, model_id):
     temp_cfg = absolutize_config(cfg, ROOT)
     original_llm = cfg.get("llm", {})
     mamay = temp_cfg.get("mamay", {})
+    json_schema = mamay.get("json_schema", False)
+    if not isinstance(json_schema, bool):
+        raise ValueError("mamay.json_schema must be true or false")
     temp_llm = {
         "base_url": mamay["base_url"],
         "model": model_id,
         "temperature": original_llm.get("temperature", 0.3),
-        "json_schema": False,
+        "json_schema": json_schema,
         "extra_body": {},
         "timeout": int(mamay.get("request_timeout", 1800)),
     }
@@ -215,6 +218,29 @@ def run_pipeline(command, timeout, stop_timeout=60):
         raise PipelineTimeoutError(
             "pipeline exceeded overall timeout of %g s; process tree cleanup attempted" % timeout
         ) from exc
+    except BaseException:
+        log("pipeline interrupted; stopping process tree PID %s" % process.pid)
+        try:
+            stop_process_tree(process.pid)
+        except BaseException:
+            log("pipeline process-tree cleanup failed:\n%s" % traceback.format_exc().rstrip())
+            try:
+                process.kill()
+            except BaseException:
+                log("pipeline root kill failed:\n%s" % traceback.format_exc().rstrip())
+        try:
+            process.wait(timeout=stop_timeout)
+        except BaseException:
+            log("pipeline cleanup wait failed:\n%s" % traceback.format_exc().rstrip())
+            try:
+                process.kill()
+            except BaseException:
+                log("pipeline root kill failed:\n%s" % traceback.format_exc().rstrip())
+            try:
+                process.wait(timeout=5)
+            except BaseException:
+                log("pipeline final wait failed:\n%s" % traceback.format_exc().rstrip())
+        raise
 
 
 def http_request(url, timeout, payload=None):
@@ -386,7 +412,7 @@ def listening_pids(port):
     pids = set()
     for line in result.stdout.splitlines():
         fields = line.split()
-        if len(fields) < 5 or fields[0].upper() != "TCP" or fields[3].upper() != "LISTENING":
+        if len(fields) < 5 or fields[0].upper() != "TCP" or not fields[2].endswith(":0"):
             continue
         if fields[1].rsplit(":", 1)[-1] == str(port):
             pids.add(int(fields[4]))
@@ -433,7 +459,7 @@ def stop_process_tree(pid):
         captured = getattr(result, "stdout", None)
         if not output and captured:
             output = captured.decode("utf-8", "replace").strip() if isinstance(captured, bytes) else str(captured).strip()
-        if result.returncode and "not found" not in output.lower() and "не знайдено" not in output.lower():
+        if result.returncode not in (0, 128) and "not found" not in output.lower() and "не знайдено" not in output.lower():
             detail = output or "exit code %s" % result.returncode
             raise RuntimeError("taskkill PID %s failed: %s" % (pid, detail))
         log("taskkill PID %s: %s" % (pid, output))
@@ -484,6 +510,53 @@ def vram_pids():
         if first.isdigit():
             pids.add(int(first))
     return pids
+
+
+def gpu_memory_total_bytes():
+    """Return aggregate GPU memory capacity from nvidia-smi, or fail explicitly."""
+    try:
+        result = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            close_fds=True, universal_newlines=True, encoding="utf-8", errors="replace", timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError("cannot query GPU memory with nvidia-smi: %s" % exc) from exc
+    if result.returncode:
+        raise RuntimeError("nvidia-smi failed while querying GPU memory: %s" % result.stdout.strip())
+    values = []
+    for line in result.stdout.splitlines():
+        value = line.strip()
+        if not value.isdigit():
+            raise RuntimeError("invalid nvidia-smi GPU memory value: %r" % value)
+        values.append(int(value))
+    if not values:
+        raise RuntimeError("nvidia-smi reported no GPUs")
+    return sum(values) * 1024 * 1024
+
+
+def check_mamay_vram(mamay):
+    """Reject full-offload GGUFs larger than the aggregate installed VRAM."""
+    try:
+        gpu_layers = int(mamay.get("gpu_layers", 0))
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError("mamay.gpu_layers must be an integer") from exc
+    if gpu_layers < 999:
+        return
+    gguf = Path(mamay["gguf"])
+    try:
+        model_bytes = gguf.stat().st_size
+    except OSError as exc:
+        raise RuntimeError("cannot read Mamay GGUF size at %s: %s" % (gguf, exc)) from exc
+    memory_bytes = gpu_memory_total_bytes()
+    if model_bytes > memory_bytes:
+        raise RuntimeError(
+            "Mamay GGUF is larger than total GPU memory (%0.1f GiB > %0.1f GiB); "
+            "original server was not stopped. Reduce gpu_layers or use a smaller quantization."
+            % (model_bytes / (1024 ** 3), memory_bytes / (1024 ** 3))
+        )
+    log("GPU memory preflight passed: GGUF %0.1f GiB, total VRAM %0.1f GiB"
+        % (model_bytes / (1024 ** 3), memory_bytes / (1024 ** 3)))
 
 
 def wait_for_vram_release(pids, timeout):
@@ -551,8 +624,10 @@ def _root_ancestor(listener, by_pid, original):
     return root
 
 
-def stop_original_server(original):
+def stop_original_server(original, state=None):
     """Stop the root tree of the configured server, never unrelated Python PIDs."""
+    if state is None:
+        state = {"killed": False}
     port = int(original["port"])
     listeners = listening_pids(port)
     if not listeners:
@@ -572,7 +647,31 @@ def stop_original_server(original):
         raise RuntimeError("no identified original server process tree")
     tree = _tree_pids(roots, by_pid)
     for root in sorted(roots):
+        state["killed"] = True
         stop_process_tree(root)
+    pending = set(tree)
+    while pending:
+        current = {int(item["ProcessId"]): item for item in read_processes()
+                   if item.get("ProcessId") is not None}
+        survivors = []
+        for pid in sorted(pending):
+            live = current.get(pid)
+            if live is None:
+                pending.remove(pid)
+                continue
+            previous = by_pid[pid]
+            if (str(live.get("Name", "")).casefold() != str(previous.get("Name", "")).casefold()
+                    or str(live.get("CommandLine") or "") != str(previous.get("CommandLine") or "")):
+                log("not stopping PID %s after process identity changed" % pid)
+                pending.remove(pid)
+                continue
+            survivors.append(pid)
+        if not survivors:
+            break
+        pid = survivors[0]
+        log("stopping surviving original-tree PID %s" % pid)
+        stop_process_tree(pid)
+        pending.remove(pid)
     wait_for_port_free(original["host"], port, original.get("stop_timeout", 60))
     # Include descendants such as basalt --serve even when their command line
     # does not contain --port; this is the GPU ownership check after taskkill.
@@ -695,12 +794,12 @@ def run_handoff(config_path, pipeline_args):
         raise RuntimeError("config.json has no mamay section")
     temp_path = None
     mamay_process = None
-    original_attempted = False
+    original_state = {"killed": False}
     exit_code = 0
     errors = []
     try:
-        original_attempted = True
-        stopped = stop_original_server(mamay["original"])
+        check_mamay_vram(mamay)
+        stopped = stop_original_server(mamay["original"], original_state)
         log("original server stop result: %s" % stopped)
         ensure_port_available(mamay["host"], mamay["port"])
         mamay_process, server_log_offset = start_mamay(mamay)
@@ -749,42 +848,59 @@ def run_handoff(config_path, pipeline_args):
         errors.append(str(exc))
         log("ERROR: %s\n%s" % (exc, traceback.format_exc().rstrip()))
     finally:
-        if mamay_process is not None:
-            try:
-                stop_mamay(mamay_process, mamay)
-            except KeyboardInterrupt as exc:
-                if not exit_code:
-                    exit_code = 130
-                errors.append("KeyboardInterrupt during Mamay cleanup: %s" % exc)
-                log("KeyboardInterrupt during Mamay cleanup:\n%s" % traceback.format_exc().rstrip())
-            except Exception as exc:
-                if not exit_code:
-                    exit_code = 1
-                errors.append("Mamay cleanup: %s" % exc)
-                log("Mamay cleanup failed:\n%s" % traceback.format_exc().rstrip())
-        if temp_path is not None:
-            try:
-                Path(temp_path).unlink()
-            except FileNotFoundError:
-                pass
-            except Exception as exc:
-                if not exit_code:
-                    exit_code = 1
-                errors.append("temp config cleanup: %s" % exc)
-                log("temp config cleanup failed:\n%s" % traceback.format_exc().rstrip())
-        if original_attempted:
-            try:
-                restore_original(cfg, mamay)
-            except KeyboardInterrupt as exc:
-                if not exit_code:
-                    exit_code = 130
-                errors.append("KeyboardInterrupt during restore: %s" % exc)
-                log("KeyboardInterrupt during restore:\n%s" % traceback.format_exc().rstrip())
-            except Exception as exc:
-                if not exit_code:
-                    exit_code = 1
-                errors.append("restore: %s" % exc)
-                log("restore failed:\n%s" % traceback.format_exc().rstrip())
+        signal_handler_saved = False
+        previous_sigint = None
+        try:
+            previous_sigint = signal.signal(signal.SIGINT, signal.SIG_IGN)
+            signal_handler_saved = True
+        except ValueError as exc:
+            log("cannot ignore SIGINT during cleanup: %s" % exc)
+        try:
+            if mamay_process is not None:
+                try:
+                    stop_mamay(mamay_process, mamay)
+                except KeyboardInterrupt as exc:
+                    if not exit_code:
+                        exit_code = 130
+                    errors.append("KeyboardInterrupt during Mamay cleanup: %s" % exc)
+                    log("KeyboardInterrupt during Mamay cleanup:\n%s" % traceback.format_exc().rstrip())
+                except Exception as exc:
+                    if not exit_code:
+                        exit_code = 1
+                    errors.append("Mamay cleanup: %s" % exc)
+                    log("Mamay cleanup failed:\n%s" % traceback.format_exc().rstrip())
+            if temp_path is not None:
+                try:
+                    Path(temp_path).unlink()
+                except FileNotFoundError:
+                    pass
+                except KeyboardInterrupt as exc:
+                    if not exit_code:
+                        exit_code = 130
+                    errors.append("KeyboardInterrupt during temp config cleanup: %s" % exc)
+                    log("KeyboardInterrupt during temp config cleanup:\n%s"
+                        % traceback.format_exc().rstrip())
+                except Exception as exc:
+                    if not exit_code:
+                        exit_code = 1
+                    errors.append("temp config cleanup: %s" % exc)
+                    log("temp config cleanup failed:\n%s" % traceback.format_exc().rstrip())
+            if original_state["killed"]:
+                try:
+                    restore_original(cfg, mamay)
+                except KeyboardInterrupt as exc:
+                    if not exit_code:
+                        exit_code = 130
+                    errors.append("KeyboardInterrupt during restore: %s" % exc)
+                    log("KeyboardInterrupt during restore:\n%s" % traceback.format_exc().rstrip())
+                except Exception as exc:
+                    if not exit_code:
+                        exit_code = 1
+                    errors.append("restore: %s" % exc)
+                    log("restore failed:\n%s" % traceback.format_exc().rstrip())
+        finally:
+            if signal_handler_saved:
+                signal.signal(signal.SIGINT, previous_sigint)
     if errors:
         log("FAIL: %s" % " | ".join(errors))
         return exit_code or 1

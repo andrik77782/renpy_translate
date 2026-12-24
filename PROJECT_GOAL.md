@@ -21,7 +21,7 @@ game/
 ## 2. Середовище та інструменти (Environment)
 - **ОС:** Windows (PowerShell).
 - **Python середовище:** Вбудований Python із Ren'Py SDK:
-  `D:\renpy-sdk\x\renpy-8.6.2-sdk\lib\py3-windows-x86_64\python.exe`
+  `<REN'PY_SDK>\lib\py3-windows-x86_64\python.exe`
 - **Цільова гра (поточний кейс):** *Our Life: Now & Forever* (Steam, Ren'Py 8.x, ресурси запаковані у `.rpa`, великий обсяг тексту — потрібна підтримка поетапного/модульного перекладу та збереження прогресу).
 - **LLM Backend:** Локальний OpenAI-сумісний сервер (`http://localhost:8080/v1` або конфігурований endpoint у `.env` / `config.json`).
 
@@ -95,5 +95,5 @@ game/
 
 - `config.json` зберігає початковий `llm` без змін і додає окремий `mamay` backend: GGUF, `llama-server`, порт 10108, alias, context/GPU layers і launcher відновлення.
 - `translate_with_mamay.py` зупиняє лише ідентифіковане дерево Nemo-сервера 10107 (кореневий `basalt.exe` через `taskkill /T /F`), запускає Mamay, робить health/models/smoke перевірки й передає `pipeline.py` тимчасовий `--config`.
-- У `finally` Mamay зупиняється, тимчасовий config видаляється, а попередня модель відновлюється через `C:\basalt090\start_basalt_10107.bat` і перевіряється через `/v1/models`.
-- Типовий запуск: `python translate_with_mamay.py translate --only "Step 1/*" --limit 200 --force`; повний 200-рядковий прогін виконує архітектор після рев’ю.
+- У `finally` Mamay зупиняється, тимчасовий config видаляється, а попередня модель відновлюється через launcher, заданий у `mamay.original` config, і перевіряється через `/v1/models`.
+- Типовий запуск: `python translate_with_mamay.py translate --only "Step 1/*" --limit 200`; додавайте `--force` лише для явного переведення вибраних файлів наново.

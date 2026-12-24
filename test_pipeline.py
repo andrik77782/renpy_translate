@@ -1,7 +1,8 @@
 """End-to-end test with a fake game, fake Ren'Py SDK and fake LLM. python test_pipeline.py"""
-import json, pickle, tempfile, threading, unittest, zipfile, zlib
+import contextlib, io, json, pickle, tempfile, threading, unittest, zipfile, zlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from unittest import mock
 import pipeline as P
 
 TEMPLATE = '''translate ukrainian start_1a:
@@ -69,6 +70,279 @@ def make_rpa(path, files, key=0x42424242):
 
 
 class Test(unittest.TestCase):
+    def test_force_requires_file_scope(self):
+        with tempfile.TemporaryDirectory() as d:
+            config = Path(d) / "config.json"
+            config.write_text('{"llm":{"base_url":"http://localhost","model":"m"}}',
+                              encoding="utf-8")
+            with self.assertRaisesRegex(SystemExit, "лише разом із --only"):
+                P.main(["translate", "--force", "--config", str(config)])
+
+    def test_replaceable_words_are_configurable(self):
+        cfg = {"replaceable": ["choice_word"]}
+        self.assertTrue(P.replaceable("[choice_word]", cfg))
+        self.assertFalse(P.replaceable("[they]", cfg))
+        item = P.Item("key", "You are [choice_word].", "narrator", 0, (0, 0), "")
+        with mock.patch.object(P, "ask_llm", return_value={"0": "Тобі пасує."}) as ask:
+            result = P.translate_batch(cfg, "", [item], [], 1, [])
+        self.assertEqual(result["key"], "Тобі пасує.")
+        payload = ask.call_args.args[2]
+        self.assertEqual(payload["lines"][0]["optional"], ["[[VAR_0]]"])
+
+    def test_run_renpy_uses_closed_stdin_and_configured_timeout(self):
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "renpy.py").write_text("", encoding="utf-8")
+            cfg = {"sdk_dir": root, "workspace": root / "workspace", "renpy_timeout": 9}
+            result = SimpleNamespace(stdout="lint output")
+            with mock.patch.object(P, "sdk_python", return_value="python"), \
+                    mock.patch.object(P.subprocess, "run", return_value=result) as run:
+                self.assertIs(P.run_renpy(cfg, "lint"), result)
+            self.assertEqual(run.call_args.kwargs["stdin"], P.subprocess.DEVNULL)
+            self.assertEqual(run.call_args.kwargs["timeout"], 9)
+
+    def test_run_renpy_reports_timeout(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "renpy.py").write_text("", encoding="utf-8")
+            cfg = {"sdk_dir": root, "workspace": root / "workspace", "renpy_timeout": 3}
+            expired = P.subprocess.TimeoutExpired(cmd=["renpy"], timeout=3)
+            with mock.patch.object(P, "sdk_python", return_value="python"), \
+                    mock.patch.object(P.subprocess, "run", side_effect=expired):
+                with self.assertRaisesRegex(SystemExit, "timed out after 3 seconds"):
+                    P.run_renpy(cfg, "lint")
+
+    def test_unrpyc_uses_closed_stdin_and_configured_timeout(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            source = root / "source/game"
+            source.mkdir(parents=True)
+            (source / "script.rpyc").write_bytes(b"compiled")
+            tool = root / "unrpyc.py"
+            tool.write_text("", encoding="utf-8")
+            cfg = {
+                "game_dir": root / "source",
+                "workspace": root / "workspace",
+                "unrpyc": tool,
+                "renpy_timeout": 11,
+            }
+
+            def fake_unrpyc(command, **_kwargs):
+                Path(command[-1]).with_suffix(".rpy").write_text(
+                    "label start:\n", encoding="utf-8")
+                return None
+
+            with mock.patch.object(P, "sdk_python", return_value="python"), \
+                    mock.patch.object(P.subprocess, "run", side_effect=fake_unrpyc) as run:
+                P.cmd_extract(cfg, type("Args", (), {"force": False})())
+            self.assertEqual(run.call_args.kwargs["stdin"], P.subprocess.DEVNULL)
+            self.assertEqual(run.call_args.kwargs["timeout"], 11)
+
+    def test_extract_rpa_does_not_overwrite_translations(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            archive = root / "patch.rpa"
+            make_rpa(archive, {
+                "tl/ukrainian/script.rpy": b"archive translation",
+                "script.rpy": b"game script",
+            })
+            dest = root / "workspace/game"
+            translated = dest / "tl/ukrainian/script.rpy"
+            translated.parent.mkdir(parents=True)
+            translated.write_bytes(b"manual translation")
+
+            count = P.extract_rpa(archive, dest)
+
+            self.assertEqual(count, 1)
+            self.assertEqual(translated.read_bytes(), b"manual translation")
+            self.assertEqual((dest / "script.rpy").read_bytes(), b"game script")
+
+    def test_write_atomic_retries_permission_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            target = Path(d) / "output.txt"
+            replace = P.os.replace
+            attempts = []
+
+            def replace_with_retries(source, destination):
+                attempts.append((source, destination))
+                if len(attempts) < 3:
+                    raise PermissionError("busy")
+                return replace(source, destination)
+
+            with mock.patch.object(P.os, "replace", side_effect=replace_with_retries), \
+                    mock.patch.object(P.time, "sleep") as sleep, \
+                    mock.patch.object(P.os, "fsync", wraps=P.os.fsync) as fsync:
+                P.write_atomic(target, "complete")
+            self.assertEqual(target.read_text(encoding="utf-8"), "complete")
+            self.assertEqual(len(attempts), 3)
+            self.assertEqual(sleep.call_count, 2)
+            self.assertEqual([call.args for call in sleep.call_args_list], [(0.2,), (0.2,)])
+            fsync.assert_called_once()
+
+    def test_save_cache_reads_only_trailing_byte(self):
+        with tempfile.TemporaryDirectory() as d:
+            cache_path = Path(d) / "cache.jsonl"
+            cache_path.write_bytes(b'{"key":"torn"')
+            with mock.patch.object(Path, "read_bytes", side_effect=AssertionError("full read")):
+                P.save_cache(cache_path, [("new-key", "uk")], "fp")
+            rows = cache_path.read_bytes().splitlines()
+            self.assertEqual(json.loads(rows[-1]),
+                             {"key": "new-key", "uk": "uk", "fp": "fp"})
+            self.assertEqual(rows[0], b'{"key":"torn"')
+
+    def test_cache_fingerprint_invalidates_old_entries(self):
+        cfg = {"llm": {"base_url": "http://localhost/v1", "model": "model-a"}}
+        fingerprint = P.cache_fingerprint(cfg, "{}")
+        self.assertEqual(fingerprint, P.cache_fingerprint(cfg, "{}"))
+        changed_glossary = P.cache_fingerprint(cfg, '{"name": "new"}')
+        changed_model = P.cache_fingerprint(
+            {"llm": {"base_url": "http://localhost/v1", "model": "model-b"}}, "{}")
+        with mock.patch.object(P, "SYSTEM", P.SYSTEM + "\nAdditional prompt rule."):
+            changed_prompt = P.cache_fingerprint(cfg, "{}")
+        self.assertNotEqual(fingerprint, changed_glossary)
+        self.assertNotEqual(fingerprint, changed_model)
+        self.assertNotEqual(fingerprint, changed_prompt)
+
+        with tempfile.TemporaryDirectory() as d:
+            cache_path = Path(d) / "cache.jsonl"
+            cache_path.write_text('{"key":"line-key","uk":"legacy"}\n', encoding="utf-8")
+            self.assertEqual(P.load_cache(cache_path), {})
+            P.save_cache(cache_path, [("line-key", "cached")], fingerprint)
+            cache = P.load_cache(cache_path)
+            self.assertEqual(cache[(fingerprint, "line-key")], "cached")
+            self.assertNotIn((changed_glossary, "line-key"), cache)
+
+    def test_cached_translation_is_revalidated_before_use(self):
+        source_text = (
+            'translate ukrainian start:\n\n'
+            '    # e "You imagined it."\n'
+            '    e ""\n'
+        )
+        corrected = "{ukg=ти уявив|ти уявила|ти уявили}."
+        for cached, expected_calls in (("Ти уявив це.", 1), ("Ти просто йдеш.", 0)):
+            with self.subTest(cached=cached), tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                tl = root / "game/tl/ukrainian"
+                tl.mkdir(parents=True)
+                path = tl / "script.rpy"
+                path.write_text(source_text, encoding="utf-8")
+                cfg = {
+                    "workspace": root,
+                    "cache": root / "cache.jsonl",
+                    "glossary": root / "glossary.json",
+                    "retries": 1,
+                    "llm": {"base_url": "http://localhost/v1", "model": "m"},
+                }
+                item = P.parse(source_text)[1][0]
+                file_glossary = "{}\nCurrent script file: script.rpy"
+                fingerprint = P.cache_fingerprint(cfg, file_glossary)
+                P.save_cache(cfg["cache"], [(item.key, cached)], fingerprint)
+                args = type("Args", (), {
+                    "limit": None, "only": None, "force": False,
+                })()
+                with mock.patch.object(P, "ask_llm", return_value={"0": corrected}) as ask:
+                    P.cmd_translate(cfg, args)
+                self.assertEqual(ask.call_count, expected_calls)
+                self.assertIn(corrected if expected_calls else cached,
+                              P.parse(path.read_text(encoding="utf-8"))[1][0].current)
+
+    def test_translate_batch_rejects_zero_retries(self):
+        item = P.Item("key", "Hello", "narrator", 0, (0, 5), "")
+        with self.assertRaisesRegex(ValueError, "retries"):
+            P.translate_batch({}, "", [item], [], 0, [])
+
+    def test_translate_failure_reports_file_line_and_exits_nonzero(self):
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            tl = root / "game/tl/ukrainian"
+            tl.mkdir(parents=True)
+            (tl / "script.rpy").write_text(
+                'translate ukrainian start:\n\n    # e "Hello"\n    e ""\n',
+                encoding="utf-8")
+            cfg = {"workspace": root, "cache": root / "cache.jsonl",
+                   "glossary": root / "glossary.json",
+                   "llm": {"base_url": "http://localhost/v1", "model": "m"}}
+            args = SimpleNamespace(limit=None, only=None, force=False)
+
+            def fail_batch(_cfg, _glossary, batch, _context, _retries, failures):
+                failures.append((batch[0], "test failure"))
+                return {}
+
+            output = io.StringIO()
+            with mock.patch.object(P, "translate_batch", side_effect=fail_batch), \
+                    contextlib.redirect_stdout(output):
+                with self.assertRaises(SystemExit) as exc:
+                    P.cmd_translate(cfg, args)
+            self.assertEqual(exc.exception.code, 2)
+            self.assertIn("script.rpy:4", output.getvalue())
+            self.assertIn("key=start:0:", output.getvalue())
+
+    def test_protect_literal_closing_brackets(self):
+        for source in ("A lone ] bracket", "{{literal}}", "{{x}"):
+            with self.subTest(source=source):
+                masked, tokens = P.protect(source)
+                self.assertEqual(P.restore(masked, source, tokens), source)
+
+    def test_protect_strftime_directives(self):
+        source = "%A %B %a %b"
+        masked, tokens = P.protect(source)
+        self.assertEqual([token for _, token in tokens], ["%A", "%B", "%a", "%b"])
+        self.assertEqual(P.restore(masked, source, tokens), source)
+
+    def test_ask_llm_retries_transient_http_error(self):
+        translated = {"translations": [{"id": "0", "uk": "Вітаю"}]}
+        response_body = json.dumps({
+            "choices": [{"message": {"content": json.dumps(translated)}}]
+        }).encode("utf-8")
+        opener = mock.Mock()
+        opener.open.side_effect = [
+            P.urllib.error.HTTPError("http://local", 503, "busy", {}, io.BytesIO(b"busy")),
+            io.BytesIO(response_body),
+        ]
+        cfg = {"retries": 2, "llm": {"base_url": "http://local/v1", "model": "m",
+                                     "json_schema": False}}
+        with mock.patch.object(P.urllib.request, "build_opener", return_value=opener), \
+                mock.patch.object(P.time, "sleep") as sleep:
+            self.assertEqual(P.ask_llm(cfg, "{}", {"lines": [{"id": "0"}]}),
+                             {"0": "Вітаю"})
+        self.assertEqual(opener.open.call_count, 2)
+        sleep.assert_called_once_with(1)
+
+    def test_ask_llm_retries_network_error(self):
+        translated = {"translations": [{"id": "0", "uk": "Вітаю"}]}
+        response_body = json.dumps({
+            "choices": [{"message": {"content": json.dumps(translated)}}]
+        }).encode("utf-8")
+        opener = mock.Mock()
+        opener.open.side_effect = [
+            P.urllib.error.URLError("temporary disconnect"),
+            io.BytesIO(response_body),
+        ]
+        cfg = {"retries": 2, "llm": {"base_url": "http://local/v1", "model": "m",
+                                     "json_schema": False}}
+        with mock.patch.object(P.urllib.request, "build_opener", return_value=opener), \
+                mock.patch.object(P.time, "sleep"):
+            self.assertEqual(P.ask_llm(cfg, "{}", {"lines": [{"id": "0"}]}),
+                             {"0": "Вітаю"})
+        self.assertEqual(opener.open.call_count, 2)
+
+    def test_ask_llm_does_not_retry_client_error(self):
+        opener = mock.Mock()
+        opener.open.side_effect = P.urllib.error.HTTPError(
+            "http://local", 400, "bad request", {}, io.BytesIO(b"bad request"))
+        cfg = {"retries": 3, "llm": {"base_url": "http://local/v1", "model": "m",
+                                 "json_schema": False}}
+        with mock.patch.object(P.urllib.request, "build_opener", return_value=opener), \
+                mock.patch.object(P.time, "sleep") as sleep:
+            with self.assertRaises(SystemExit):
+                P.ask_llm(cfg, "{}", {"lines": [{"id": "0"}]})
+        self.assertEqual(opener.open.call_count, 1)
+        sleep.assert_not_called()
+
     def test_restore_var_demasking(self):
         source = ("Well, either way, that meant every one of you would be going to the dance hall. "
                   "[qiu.nickname]'s parents had already promised to drive you. You couldn't miss it.")
@@ -128,7 +402,7 @@ class Test(unittest.TestCase):
             "config": SimpleNamespace(self_closing_custom_text_tags={}),
             "store": SimpleNamespace(pronoun="he/him"),
         }
-        body = P.GENDER_RPY.split("\n", 1)[1]
+        body = P.gender_rpy({"gender": {}}).split("\n", 1)[1]
         body = "\n".join(line[4:] if line.startswith("    ") else line
                          for line in body.splitlines())
         exec(body, ns)
@@ -144,6 +418,57 @@ class Test(unittest.TestCase):
             self.assertEqual(render("ч|ж|н", pronoun), "н")
         self.assertEqual(render("a||c", "she/her"), "c")
         self.assertEqual(render("a|b", "they/them"), "b")
+
+    def test_gender_config_custom_variable_and_disabled_mode(self):
+        from types import SimpleNamespace
+
+        cfg = {"gender": {
+            "enabled": True,
+            "pronoun_variable": "player_gender",
+            "masculine_values": ["masc"],
+            "feminine_values": ["fem"],
+        }}
+        ns = {
+            "renpy": SimpleNamespace(TEXT_TEXT="text"),
+            "config": SimpleNamespace(self_closing_custom_text_tags={}),
+            "store": SimpleNamespace(player_gender="fem"),
+        }
+        body = P.gender_rpy(cfg).split("\n", 1)[1]
+        body = "\n".join(line[4:] if line.startswith("    ") else line
+                         for line in body.splitlines())
+        exec(body, ns)
+        tag = ns["_uk_gender_tag"]
+        self.assertEqual(tag(None, "ч|ж|н")[0][1], "ж")
+        ns["store"].player_gender = "masc"
+        self.assertEqual(tag(None, "ч|ж|н")[0][1], "ч")
+
+        disabled = {"gender": {"enabled": False}}
+        source = "You imagined it."
+        _, tokens = P.protect(source)
+        P.restore("Ти уявив це.", source, tokens, disabled)
+        self.assertNotIn("{ukg=", P.system_prompt(disabled))
+        self.assertIsNone(P.gender_rpy(disabled))
+        with self.assertRaisesRegex(ValueError, "gender.enabled=false"):
+            P.restore("{ukg=ти уявив|ти уявила|ти уявили}", source, tokens, disabled)
+        self.assertEqual(P.line_errors(source, "Ти уявив це.", disabled), [])
+        self.assertTrue(P.line_errors(
+            source, "{ukg=ти уявив|ти уявила|ти уявили}", disabled))
+
+    def test_gender_disabled_removes_generated_runtime_tag(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            tl = root / "game/tl/ukrainian"
+            tl.mkdir(parents=True)
+            (root / "game").mkdir(exist_ok=True)
+            generated = tl / "uk_gender.rpy"
+            generated.write_text("old generated tag", encoding="utf-8")
+            cfg = {
+                "workspace": root,
+                "fonts_dir": P.ROOT / "assets/fonts",
+                "gender": {"enabled": False},
+            }
+            P.write_extras(cfg)
+            self.assertFalse(generated.exists())
 
     def test_check_files_gender(self):
         with tempfile.TemporaryDirectory() as d:
@@ -169,7 +494,11 @@ class Test(unittest.TestCase):
 
     def test_all(self):
         srv = HTTPServer(("127.0.0.1", 0), LLM)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        server_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        server_thread.start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(server_thread.join, 2)
+        self.addCleanup(srv.shutdown)
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)
             (d / "steam/game").mkdir(parents=True)
@@ -203,7 +532,6 @@ class Test(unittest.TestCase):
             run("translate")
             self.assertEqual(len(CALLS), n)
             self.assertEqual((tl / "script.rpy").read_text(encoding="utf-8").count('"UK '), 3)
-        srv.shutdown()
 
 
 if __name__ == "__main__":

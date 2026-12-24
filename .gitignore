@@ -5,9 +5,16 @@
 /logs/
 /game/
 /tools/
+/models/
+/renpy-sdk/
+/llama.cpp/
+/basalt090/
 /vars.txt
 __pycache__/
 *.py[cod]
+*.gguf
+*.basalt
+*.tmp
 .venv/
 venv/
 .env*

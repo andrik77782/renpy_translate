@@ -1,5 +1,5 @@
 """Ren'Py en->uk localization pipeline. Stdlib only, Python 3.9+."""
-import argparse, fnmatch, hashlib, json, os, pickle, re, shutil, subprocess, sys
+import argparse, fnmatch, hashlib, json, os, pickle, re, shutil, subprocess, sys, time
 import urllib.request, urllib.error, zipfile, zlib, io
 from pathlib import Path
 
@@ -30,7 +30,16 @@ def write_atomic(path, text):
     tmp = path.with_name(path.name + ".tmp")
     with open(tmp, "w", encoding="utf-8", newline="") as f:
         f.write(text)
-    os.replace(tmp, path)
+        f.flush()
+        os.fsync(f.fileno())
+    for attempt in range(5):
+        try:
+            os.replace(tmp, path)
+            break
+        except PermissionError:
+            if attempt == 4:
+                raise
+            time.sleep(0.2)
 
 
 def read_text(path):
@@ -68,10 +77,14 @@ def extract_rpa(archive, dest):
         f.seek(offset)
         index = SafeUnpickler(io.BytesIO(zlib.decompress(f.read())),
                               encoding="latin-1").load()
+        extracted = 0
         for name, chunks in index.items():
             target = (dest / name).resolve()
             if dest not in target.parents:
                 die("небезпечний шлях в архіві: %r" % name)
+            parts = name.replace("\\", "/").split("/")
+            if len(parts) >= 2 and tuple(part.lower() for part in parts[:2]) == ("tl", LANG):
+                continue
             target.parent.mkdir(parents=True, exist_ok=True)
             with open(target, "wb") as out:
                 for chunk in chunks:
@@ -88,7 +101,8 @@ def extract_rpa(archive, dest):
                             die("пошкоджений архів %s" % archive.name)
                         out.write(block)
                         left -= len(block)
-    return len(index)
+            extracted += 1
+    return extracted
 
 
 def sdk_python(cfg):
@@ -127,7 +141,14 @@ def cmd_extract(cfg, args):
         if not tool or not tool.exists():
             die("%d файлів .rpyc без .rpy: вкажіть шлях до unrpyc.py у config.json" % len(orphans))
         for i in range(0, len(orphans), 50):
-            subprocess.run([sdk_python(cfg), str(tool)] + [str(p) for p in orphans[i:i + 50]], check=True)
+            try:
+                subprocess.run(
+                    [sdk_python(cfg), str(tool)] + [str(p) for p in orphans[i:i + 50]],
+                    check=True, stdin=subprocess.DEVNULL,
+                    timeout=cfg.get("renpy_timeout", 1800),
+                )
+            except subprocess.TimeoutExpired:
+                die("unrpyc не завершився за %s секунд" % cfg.get("renpy_timeout", 1800))
         left = [p for p in orphans if not p.with_suffix(".rpy").exists()]
         if left:
             die("unrpyc не декомпілював %d файлів, напр. %s" % (len(left), left[0]))
@@ -140,9 +161,15 @@ def run_renpy(cfg, *args):
     launcher = cfg["sdk_dir"] / "renpy.py"
     if not launcher.exists():
         die("не знайдено %s" % launcher)
-    return subprocess.run([sdk_python(cfg), str(launcher), str(cfg["workspace"])] + list(args),
-                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                          universal_newlines=True, encoding="utf-8", errors="replace")
+    timeout = cfg.get("renpy_timeout", 1800)
+    try:
+        return subprocess.run(
+            [sdk_python(cfg), str(launcher), str(cfg["workspace"])] + list(args),
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            universal_newlines=True, encoding="utf-8", errors="replace", timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        die("Ren'Py command timed out after %s seconds: %s" % (timeout, " ".join(args)))
 
 
 def cmd_templates(cfg, args):
@@ -159,18 +186,12 @@ LITERAL = re.compile(r'"((?:\\.|[^"\\])*)"')
 SKIP_STATEMENTS = ("voice", "play", "stop", "queue", "scene", "show", "hide",
                    "with", "$", "pause", "nvl", "window", "#")
 GENERATED = {"fonts.rpy", "init_lang.rpy", "uk_gender.rpy"}
-
-# English words the game inserts by player choice; the translation may replace them.
-REPLACEABLE = set("""they them their theirs themself they_re they_ve are were have havent arent do dont
-s es Mx child kid sibling parent grandparent guy_gal aleck fancy lovely servant noble deity milky
-highborn wo_man bridegroom ruler p.they p.them p.their p.theirs p.themself p.they_re p.they_ve
-p.child p.kid p.Mx""".split())
 GTAG = re.compile(r'\{ukg=[^{}\[\]\\"|]*\|[^{}\[\]\\"|]*\|[^{}\[\]\\"|]*\}')
 
-GENDER_RPY = """init python:
+GENDER_RPY_TEMPLATE = """init python:
     def _uk_gender_tag(tag, argument):
         forms = [part.strip() for part in argument.split("|")]
-        index = {"he/him": 0, "she/her": 1}.get(getattr(store, "pronoun", None), 2)
+        index = %s.get(getattr(store, %s), 2)
         if index >= len(forms):
             index = len(forms) - 1
         value = forms[index] if index >= 0 else ""
@@ -182,8 +203,53 @@ GENDER_RPY = """init python:
 """
 
 
-def replaceable(token):
-    return token[:1] == "[" and token[1:-1].split("!")[0] in REPLACEABLE
+def gender_options(cfg):
+    options = cfg.get("gender", {}) if cfg is not None else {}
+    if not isinstance(options, dict):
+        die("gender має бути об'єктом у конфігурації")
+    enabled = options.get("enabled", True)
+    if not isinstance(enabled, bool):
+        die("gender.enabled має бути true або false")
+    variable = options.get("pronoun_variable", "pronoun")
+    if not isinstance(variable, str) or not variable.isidentifier():
+        die("gender.pronoun_variable має бути назвою змінної Ren'Py")
+    masculine = options.get("masculine_values", ["he/him"])
+    feminine = options.get("feminine_values", ["she/her"])
+    for key, values in (("masculine_values", masculine), ("feminine_values", feminine)):
+        if not isinstance(values, list) or not all(isinstance(value, str) and value for value in values):
+            die("gender.%s має бути списком непорожніх рядків" % key)
+    if set(masculine).intersection(feminine):
+        die("gender.masculine_values і gender.feminine_values не можуть перетинатися")
+    return enabled, variable, masculine, feminine
+
+
+def gender_enabled(cfg):
+    return gender_options(cfg)[0]
+
+
+def gender_rpy(cfg):
+    enabled, variable, masculine, feminine = gender_options(cfg)
+    if not enabled:
+        return None
+    pronoun_indexes = {value: 0 for value in masculine}
+    pronoun_indexes.update({value: 1 for value in feminine})
+    return GENDER_RPY_TEMPLATE % (
+        json.dumps(pronoun_indexes, ensure_ascii=True),
+        json.dumps(variable, ensure_ascii=True),
+    )
+
+
+def replaceable_tokens(cfg):
+    values = cfg.get("replaceable", []) if cfg is not None else []
+    if (not isinstance(values, list)
+            or not all(isinstance(value, str) and value for value in values)):
+        die("replaceable має бути списком непорожніх рядків")
+    return set(values)
+
+
+def replaceable(token, cfg=None):
+    return (token[:1] == "[" and token[1:-1].split("!")[0]
+            in replaceable_tokens(cfg))
 
 
 def what_span(code):
@@ -275,8 +341,9 @@ TOKEN = re.compile(
     r"\{\{|\[\["                                   # literal braces
     r"|\{[^{}]*\}"                                  # text tags
     r"|\[(?:[^\[\]]|\[[^\[\]]*\])*\]"               # interpolation
+    r"|[\]}]"                                       # unmatched literal closers
     r"|\\[^\"']"                                    # \n \\ \% \{ etc.
-    r"|%\([^)]*\)[-#0 +]*[\d.]*[a-zA-Z]|%[sd]")     # printf style
+    r"|%\([^)]*\)[-#0 +]*[\d.]*[a-zA-Z]|%[sd]|%[aAbB]")  # printf and strftime
 
 
 def protect(source):
@@ -335,11 +402,13 @@ COND = re.compile(r"\{/?(?:if|elif|else)\b[^{}]*\}")
 GLUED = re.compile(r"[^\W\d_](?:\{/?(?:if|elif|else)\b[^{}]*\})+(?=[^\W\d_])")
 
 
-def restore(translated, source, tokens):
+def restore(translated, source, tokens, cfg=None):
     """Return escaped Ren'Py text, or raise ValueError."""
     if not translated.strip():
         raise ValueError("порожній переклад")
     text = translated.replace("\r", "").replace("\n", " ")
+    if not gender_enabled(cfg) and re.search(r"\{ukg=", text):
+        raise ValueError("{ukg=...} не можна використовувати, коли gender.enabled=false")
     # A model may copy a runtime variable literally instead of its placeholder.
     # Demask only an unambiguous VAR literal, then run the existing validation.
     for ph, original in tokens:
@@ -347,7 +416,7 @@ def restore(translated, source, tokens):
                 and text.count(original) == 1):
             text = text.replace(original, ph)
     for ph, original in tokens:
-        if text.count(ph) != 1 and not (replaceable(original) and ph not in text):
+        if text.count(ph) != 1 and not (replaceable(original, cfg) and ph not in text):
             raise ValueError("втрачено або продубльовано %s" % ph)
     rest = GTAG.sub("", text)
     for ph, _ in tokens:
@@ -363,9 +432,10 @@ def restore(translated, source, tokens):
         raise ValueError("злиплися слова біля умовного тегу")
     if tags_nest(source) and not tags_nest(text):
         raise ValueError("порушено вкладеність тегів")
-    leaked = untagged_gender(text)
-    if leaked:
-        raise ValueError("родова форма «%s» без {ukg=...}" % leaked)
+    if gender_enabled(cfg):
+        leaked = untagged_gender(text)
+        if leaked:
+            raise ValueError("родова форма «%s» без {ukg=...}" % leaked)
     return text
 
 
@@ -376,20 +446,26 @@ def load_cache(path):
         for line in path.read_text(encoding="utf-8").splitlines():
             try:
                 row = json.loads(line)
-                cache[row["key"]] = row["uk"]
+                if (isinstance(row.get("fp"), str) and isinstance(row.get("key"), str)
+                        and isinstance(row.get("uk"), str)):
+                    cache[(row["fp"], row["key"])] = row["uk"]
             except (ValueError, KeyError):
                 pass  # line cut off by a crash
     return cache
 
 
-def save_cache(path, rows):
+def save_cache(path, rows, fingerprint):
     path.parent.mkdir(parents=True, exist_ok=True)
-    torn = path.exists() and path.stat().st_size and not path.read_bytes().endswith(b"\n")
-    with open(path, "a", encoding="utf-8") as f:
-        if torn:
-            f.write("\n")
+    with open(path, "a+b") as f:
+        f.seek(0, os.SEEK_END)
+        if f.tell():
+            f.seek(-1, os.SEEK_END)
+            if f.read(1) != b"\n":
+                f.seek(0, os.SEEK_END)
+                f.write(b"\n")
         for key, uk in rows:
-            f.write(json.dumps({"key": key, "uk": uk}, ensure_ascii=False) + "\n")
+            row = {"key": key, "uk": uk, "fp": fingerprint}
+            f.write((json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8"))
         f.flush()
         os.fsync(f.fileno())
 
@@ -401,14 +477,44 @@ Rules:
 - VAR placeholders are runtime values; "vars" shows their code names. Phrase sentences so grammar works for any value.
 - Placeholders listed in "optional" stand for English pronouns, verbs or gendered words. Leave them out and write proper Ukrainian instead.
 - "conditions" shows placeholders that switch text on and off. Every combination of branches must read as a correct sentence, with spaces and punctuation in the right places.
-- Use {ukg=masculine|feminine|neutral} ONLY for words about the player character. Never for Qiu, Tamarack or anyone else, even when addressed as "you": check speaker and context. When the narration follows another character, use that character's gender.
-- Never write a masculine or feminine past-tense verb, short adjective or «сам/сама» about the player outside {ukg=...}. If gender is not needed, prefer present tense or an impersonal phrase (e.g. «Тобі вдалося…», «Ти просто йдеш поруч»).
-- All three forms must keep the same grammatical person. Never switch «ти» to «вони». For the neutral form rephrase without gender, e.g. {ukg=ти прийшов|ти прийшла|ти вже тут}.
-- Apart from that tag, never add square brackets, curly braces or backslashes. Use «» for quotations.
+- Apart from source placeholders and Ren'Py tags, do not add square brackets, curly braces or backslashes. Use «» for quotations.
 - Follow the glossary for names, gender and ти/ви.
 Answer with JSON only: {"translations": [{"id": "1", "uk": "..."}]}
 Glossary:
 """
+
+GENDER_SYSTEM = """- Use {ukg=masculine|feminine|neutral} only for words about the player character, never for other characters.
+- Avoid masculine or feminine past-tense verbs, short adjectives and «сам/сама» about the player outside {ukg=...}; prefer present tense or impersonal phrasing when possible.
+- All three forms must keep the same grammatical person. For the neutral form, rephrase without gender where needed.
+"""
+
+
+def system_prompt(cfg):
+    return SYSTEM + (GENDER_SYSTEM if gender_enabled(cfg) else "")
+
+
+CACHE_FORMAT = 2  # Bump when the translation payload or validation contract changes.
+
+
+def cache_fingerprint(cfg, glossary):
+    llm = cfg["llm"]
+    inputs = {
+        "format": CACHE_FORMAT,
+        "system": system_prompt(cfg),
+        "glossary": glossary,
+        "gender": cfg.get("gender", {}),
+        "replaceable": sorted(replaceable_tokens(cfg)),
+        "llm": {
+            "base_url": llm["base_url"].rstrip("/"),
+            "model": llm["model"],
+            "temperature": llm.get("temperature", 0.3),
+            "json_schema": llm.get("json_schema", True),
+            "extra_body": llm.get("extra_body", {}),
+        },
+    }
+    encoded = json.dumps(inputs, ensure_ascii=False, sort_keys=True,
+                         separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def ask_llm(cfg, glossary, payload):
@@ -421,7 +527,7 @@ def ask_llm(cfg, glossary, payload):
                             "properties": {"id": {"type": "string", "enum": ids},
                                            "uk": {"type": "string"}}}}}}
     body = {"model": llm["model"], "temperature": llm.get("temperature", 0.3),
-            "messages": [{"role": "system", "content": SYSTEM + glossary},
+            "messages": [{"role": "system", "content": system_prompt(cfg) + glossary},
                          {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}]}
     if llm.get("json_schema", True):
         body["response_format"] = {"type": "json_schema",
@@ -433,14 +539,23 @@ def ask_llm(cfg, glossary, payload):
                                           "Authorization": "Bearer " + llm.get("api_key", "none")})
     local = re.match(r"https?://(localhost|127\.)", llm["base_url"])
     opener = urllib.request.build_opener(*([urllib.request.ProxyHandler({})] if local else []))
-    try:
-        with opener.open(req, timeout=llm.get("timeout", 600)) as r:
-            content = json.load(r)["choices"][0]["message"]["content"]
-    except urllib.error.HTTPError as e:
-        die("LLM відповіла %s: %s (якщо не підтримує json_schema, поставте \"json_schema\": false)"
-            % (e.code, e.read().decode("utf-8", "replace")[:300]))
-    except (urllib.error.URLError, OSError) as e:
-        die("LLM недоступна: %s. Прогрес збережено, запустіть ще раз." % e)
+    attempts = max(1, int(cfg.get("retries", 3)))
+    for attempt in range(attempts):
+        try:
+            with opener.open(req, timeout=llm.get("timeout", 600)) as r:
+                content = json.load(r)["choices"][0]["message"]["content"]
+            break
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode("utf-8", "replace")[:300]
+            if not 500 <= e.code < 600 or attempt + 1 == attempts:
+                die("LLM відповіла %s після %d спроб: %s "
+                    "(якщо не підтримує json_schema, поставте \"json_schema\": false)"
+                    % (e.code, attempt + 1, detail))
+        except (urllib.error.URLError, OSError) as e:
+            if attempt + 1 == attempts:
+                die("LLM недоступна після %d спроб: %s. Прогрес збережено, запустіть ще раз."
+                    % (attempt + 1, e))
+        time.sleep(min(2 ** attempt, 30))
     content = re.sub(r"(?s)<think>.*?</think>", "", content or "")
     start, end = content.find("{"), content.rfind("}")
     rows = json.loads(content[start:end + 1])["translations"]
@@ -452,7 +567,10 @@ def ask_llm(cfg, glossary, payload):
 
 def translate_batch(cfg, glossary, batch, context, retries, failures):
     """Returns {key: escaped_uk}. Retries bad lines, then splits the batch."""
+    if retries < 1:
+        raise ValueError("retries має бути не менше 1")
     result, pending = {}, list(batch)
+    last = "немає спроб"
     for _ in range(retries):
         if not pending:
             break
@@ -464,7 +582,7 @@ def translate_batch(cfg, glossary, batch, context, retries, failures):
             variables = {p: t for p, t in tokens if p.startswith("[[VAR")}
             if variables:
                 row["vars"] = variables
-                optional = [p for p, t in variables.items() if replaceable(t)]
+                optional = [p for p, t in variables.items() if replaceable(t, cfg)]
                 if optional:
                     row["optional"] = optional
             conditions = {p: t for p, t in tokens if COND.fullmatch(t)}
@@ -479,7 +597,7 @@ def translate_batch(cfg, glossary, batch, context, retries, failures):
         bad = []
         for i, it in enumerate(pending):
             try:
-                result[it.key] = restore(got[str(i)], it.source, masks[str(i)])
+                result[it.key] = restore(got[str(i)], it.source, masks[str(i)], cfg)
             except ValueError as e:
                 raw = got.get(str(i), "")[:160].replace("\r", " ").replace("\n", " ")
                 last = "%s; модель: %r" % (e, raw)
@@ -514,6 +632,9 @@ def tl_files(cfg, only=None):
 
 
 def cmd_translate(cfg, args):
+    retries = cfg.get("retries", 3)
+    if type(retries) is not int or retries < 1:
+        die("retries має бути цілим числом не менше 1")
     cache = load_cache(cfg["cache"])
     glossary = read_text(cfg["glossary"]) if cfg["glossary"].exists() else "{}"
     json.loads(glossary)  # fail early on a typo
@@ -523,34 +644,46 @@ def cmd_translate(cfg, args):
     for path, rel in files:
         if budget <= 0:
             break
+        file_glossary = glossary + "\nCurrent script file: " + rel
+        fingerprint = cache_fingerprint(cfg, file_glossary)
         lines, items = parse(read_text(path))
         todo = [it for it in items if args.force or not it.done]
         values = {it.key: it.source for it in todo if not translatable(it.source)}
         todo = [it for it in todo if it.key not in values]
         if not args.force:
-            values.update({it.key: cache[it.key] for it in todo if it.key in cache})
-            todo = [it for it in todo if it.key not in cache]
+            hits = {}
+            for it in todo:
+                cached = cache.get((fingerprint, it.key))
+                if cached is not None and not line_errors(it.source, cached, cfg):
+                    hits[it.key] = cached
+            values.update(hits)
+            todo = [it for it in todo if it.key not in hits]
         todo = todo[:int(budget) if budget != float("inf") else None]
         budget -= len(todo)
+        file_failures = []
         for i in range(0, len(todo), size):
             batch = todo[i:i + size]
             first = items.index(batch[0])
             context = [{"speaker": it.speaker, "en": it.source,
                         "uk": values.get(it.key, it.current if it.done else "")}
                        for it in items[max(0, first - 6):first]]
-            got = translate_batch(cfg, glossary + "\nCurrent script file: " + rel, batch, context, cfg.get("retries", 3), failures)
-            save_cache(cfg["cache"], got.items())
-            cache.update(got)
+            got = translate_batch(cfg, file_glossary, batch, context, retries, file_failures)
+            save_cache(cfg["cache"], got.items(), fingerprint)
+            cache.update({(fingerprint, key): uk for key, uk in got.items()})
             values.update(got)
             print("  %s: %d/%d" % (rel, min(i + size, len(todo)), len(todo)), flush=True)
+        failures.extend((rel, it, why) for it, why in file_failures)
         if values:
             # Re-read so that edits made while the model was working are not lost.
             fresh_lines, fresh = parse(read_text(path))
             allowed = {it.key for it in fresh if args.force or not it.done}
             write_atomic(path, apply(fresh_lines, [it for it in fresh if it.key in allowed], values))
-    for it, why in failures:
-        print("НЕ ПЕРЕКЛАДЕНО (%s): %s: %s" % (why, it.speaker, it.source))
+    for rel, it, why in failures:
+        print("НЕ ПЕРЕКЛАДЕНО (%s): %s:%d key=%s %s: %s"
+              % (why, rel, it.line + 1, it.key, it.speaker, it.source))
     print("translate: готово, невдалих рядків: %d" % len(failures))
+    if failures:
+        sys.exit(2)
 
 
 def cmd_scan(cfg, args):
@@ -603,7 +736,13 @@ def write_extras(cfg):
     for var in ("text_font", "name_text_font", "interface_text_font", "button_text_font",
                 "choice_button_text_font"):
         out.append("    gui.%s = \"%s\"" % (var, uk % "Regular"))
-    write_atomic(base / "uk_gender.rpy", GENDER_RPY)
+    gender_script = gender_rpy(cfg)
+    gender_path = base / "uk_gender.rpy"
+    if gender_script is None:
+        if gender_path.exists():
+            gender_path.unlink()
+    else:
+        write_atomic(gender_path, gender_script)
     write_atomic(base / "fonts.rpy", "\n".join(out) + "\n")
     write_atomic(base / "init_lang.rpy",
                  "define config.language = \"%s\"\n\n"
@@ -611,6 +750,30 @@ def write_extras(cfg):
 
 
 # ---------- 6. validation and packaging ----------
+def line_errors(source, current, cfg=None):
+    if current in ("", source):
+        return []
+    errors = []
+    if gender_enabled(cfg):
+        leaked = untagged_gender(current)
+        if leaked is not None:
+            errors.append("родова форма «%s» без {ukg=...}: %s" % (leaked, current))
+        for arg in re.findall(r"\{ukg=([^{}]*)\}", current):
+            parts = arg.split("|")
+            if len(parts) != 3 or any(not part.strip() for part in parts):
+                errors.append("некоректний {ukg=...} (треба 3 непорожні форми): %s" % current)
+    elif re.search(r"\{ukg=", current):
+        errors.append("{ukg=...} використано, хоча gender.enabled=false: %s" % current)
+    bare = GTAG.sub("", current)
+    want, got = TOKEN.findall(source), TOKEN.findall(bare)
+    lost = [t for t in want if not replaceable(t, cfg) and want.count(t) != got.count(t)]
+    added = [t for t in got if got.count(t) > want.count(t)]
+    rest = TOKEN.sub("", bare)
+    if lost or added or re.search(r"[\[\]{}]", rest) or (tags_nest(source) and not tags_nest(current)):
+        errors.append("теги/змінні не збігаються: %s" % current)
+    return errors
+
+
 def check_files(cfg):
     errors, empty = [], 0
     for path, rel in tl_files(cfg):
@@ -618,22 +781,8 @@ def check_files(cfg):
             if it.current == "":
                 empty += 1
                 continue
-            if it.current == it.source:
-                continue
-            leaked = untagged_gender(it.current)
-            if leaked is not None:
-                errors.append("%s:%d: родова форма «%s» без {ukg=...}: %s" % (rel, it.line + 1, leaked, it.current))
-            for arg in re.findall(r"\{ukg=([^{}]*)\}", it.current):
-                parts = arg.split("|")
-                if len(parts) != 3 or any(not part.strip() for part in parts):
-                    errors.append("%s:%d: некоректний {ukg=...} (треба 3 непорожні форми): %s" % (rel, it.line + 1, it.current))
-            bare = GTAG.sub("", it.current)
-            want, got = TOKEN.findall(it.source), TOKEN.findall(bare)
-            lost = [t for t in want if not replaceable(t) and want.count(t) != got.count(t)]
-            added = [t for t in got if got.count(t) > want.count(t)]
-            rest = TOKEN.sub("", bare)
-            if lost or added or re.search(r"[\[\]{}]", rest) or (tags_nest(it.source) and not tags_nest(it.current)):
-                errors.append("%s:%d: теги/змінні не збігаються: %s" % (rel, it.line + 1, it.current))
+            errors.extend("%s:%d: %s" % (rel, it.line + 1, error)
+                          for error in line_errors(it.source, it.current, cfg))
     return errors, empty
 
 
@@ -707,6 +856,8 @@ def main(argv=None):
     names = ["extract", "templates", "translate", "build"] if args.command == "all" else [args.command]
     if args.command == "all" and args.force:
         die("--force із all заборонено: запускайте extract/translate окремо")
+    if args.command == "translate" and args.force and not args.only:
+        die("--force для translate дозволено лише разом із --only")
     for name in names:
         COMMANDS[name](cfg, args)
 

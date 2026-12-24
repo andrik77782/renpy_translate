@@ -15,6 +15,22 @@ TG_LINE = "n_gen =    100, tg =   1.16 t/s, tg_3s =   1.18 t/s"
 
 
 class TestMamayHandoff(unittest.TestCase):
+    def test_netstat_parser_ignores_localized_state_text(self):
+        output = (
+            "TCP 0.0.0.0:10107 0.0.0.0:0 СЛУХАЄ 6532\n"
+            "TCP 127.0.0.1:10107 127.0.0.1:50000 ESTABLISHED 9000\n"
+        )
+        result = SimpleNamespace(returncode=0, stdout=output)
+        with mock.patch.object(T.subprocess, "run", return_value=result):
+            self.assertEqual(T.listening_pids(10107), {6532})
+
+    def test_taskkill_missing_pid_code_is_accepted(self):
+        with mock.patch.object(T.os, "name", "nt"), \
+                mock.patch.object(T.subprocess, "run",
+                                  return_value=SimpleNamespace(returncode=128, stdout=None)), \
+                mock.patch.object(T, "log"):
+            T.stop_process_tree(1234)
+
     def test_temp_config_and_pipeline_args(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -42,8 +58,20 @@ class TestMamayHandoff(unittest.TestCase):
                 self.assertEqual(cfg["llm"], raw["llm"])
                 temp.unlink()
 
+                raw["mamay"]["json_schema"] = True
+                cfg = T.absolutize_config(raw, root)
+                temp = T.make_temp_config(cfg, "reported-mamay-id")
+                data = json.loads(temp.read_text(encoding="utf-8"))
+                self.assertTrue(data["llm"]["json_schema"])
+                temp.unlink()
+
+                raw["mamay"]["json_schema"] = "false"
+                cfg = T.absolutize_config(raw, root)
+                with self.assertRaisesRegex(ValueError, "mamay.json_schema"):
+                    T.make_temp_config(cfg, "reported-mamay-id")
+
         _config, args = T.parse_cli([])
-        self.assertEqual(args, ["translate", "--only", "Step 1/*", "--limit", "200", "--force"])
+        self.assertEqual(args, ["translate", "--only", "Step 1/*", "--limit", "200"])
         _config, args = T.parse_cli(["translate", "--only", "Step 2/*", "--limit", "3", "--force"])
         command = T.pipeline_command("python", args, "temp.json")
         self.assertEqual(command[2:-2], args)
@@ -71,7 +99,7 @@ class TestMamayHandoff(unittest.TestCase):
              "CommandLine": "cmd.exe /c launcher.bat 10107"},
         ]
         with mock.patch.object(T, "listening_pids", return_value={15608}), \
-                mock.patch.object(T, "read_processes", return_value=processes), \
+                mock.patch.object(T, "read_processes", side_effect=[processes, []]), \
                 mock.patch.object(T, "stop_process_tree") as kill, \
                 mock.patch.object(T, "wait_for_port_free") as port_free, \
                 mock.patch.object(T, "wait_for_vram_release") as vram_free, \
@@ -83,7 +111,64 @@ class TestMamayHandoff(unittest.TestCase):
         self.assertNotIn(999, stopped)
         self.assertNotIn(16756, stopped)
 
-    def _run_handoff_case(self, run_kwargs, stop_kwargs=None, restore_kwargs=None, server_log=""):
+    def test_stop_original_server_kills_surviving_orphan(self):
+        model = r"C:\models\nemo.basalt"
+        original = {"port": 10107, "host": "127.0.0.1", "model": model}
+        initial = [
+            {"ProcessId": 100, "ParentProcessId": 4, "Name": "basalt.exe",
+             "CommandLine": r"basalt.exe serve \"" + model + r"\" --port 10107"},
+            {"ProcessId": 101, "ParentProcessId": 100, "Name": "python.exe",
+             "CommandLine": r"python.exe -m serve.server --model \"" + model + r"\" --port 10107"},
+            {"ProcessId": 102, "ParentProcessId": 101, "Name": "python.exe",
+             "CommandLine": "python.exe orphan-worker"},
+        ]
+        survivors = [initial[2], {
+            "ProcessId": 999, "ParentProcessId": 4, "Name": "python.exe",
+            "CommandLine": "python.exe unrelated",
+        }]
+        with mock.patch.object(T, "listening_pids", return_value={101}), \
+                mock.patch.object(T, "read_processes",
+                                  side_effect=[initial, survivors, [survivors[1]]]), \
+                mock.patch.object(T, "stop_process_tree") as kill, \
+                mock.patch.object(T, "wait_for_port_free"), \
+                mock.patch.object(T, "wait_for_vram_release"), \
+                mock.patch.object(T, "log"):
+            stopped = T.stop_original_server(original)
+        self.assertEqual(kill.call_args_list, [mock.call(100), mock.call(102)])
+        self.assertEqual(stopped, [100, 101, 102])
+
+    def test_vram_preflight_checks_gguf_and_fails_before_handoff(self):
+        with tempfile.TemporaryDirectory() as directory:
+            gguf = Path(directory) / "mamay.gguf"
+            gguf.write_bytes(b"x" * 20)
+            mamay = {"gpu_layers": 999, "gguf": str(gguf)}
+            with mock.patch.object(T, "gpu_memory_total_bytes", return_value=16):
+                with self.assertRaisesRegex(RuntimeError, "larger than total GPU memory"):
+                    T.check_mamay_vram(mamay)
+
+        cfg = {"mamay": {"gpu_layers": 999, "gguf": "not-needed.gguf"}}
+        with mock.patch.object(T, "read_config", return_value=cfg), \
+                mock.patch.object(T, "check_mamay_vram",
+                                  side_effect=RuntimeError("insufficient VRAM")) as check, \
+                mock.patch.object(T, "stop_original_server") as stop, \
+                mock.patch.object(T, "restore_original") as restore, \
+                mock.patch.object(T, "log"):
+            self.assertEqual(T.run_handoff("config.json", []), 1)
+        check.assert_called_once_with(cfg["mamay"])
+        stop.assert_not_called()
+        restore.assert_not_called()
+
+    def test_gpu_memory_total_aggregates_all_devices(self):
+        result = SimpleNamespace(returncode=0, stdout="16384\n8192\n")
+        with mock.patch.object(T.subprocess, "run", return_value=result) as run:
+            self.assertEqual(T.gpu_memory_total_bytes(), 24 * 1024 ** 3)
+        self.assertEqual(run.call_args.args[0], [
+            "nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits",
+        ])
+        self.assertEqual(run.call_args.kwargs["stdin"], subprocess.DEVNULL)
+
+    def _run_handoff_case(self, run_kwargs, stop_kwargs=None, restore_kwargs=None, server_log="",
+                          original_stop_kwargs=None, ensure_kwargs=None):
         with tempfile.TemporaryDirectory() as directory:
             temp = Path(directory) / "temp-config.json"
             temp.write_text("{}", encoding="utf-8")
@@ -102,9 +187,16 @@ class TestMamayHandoff(unittest.TestCase):
                 },
             }
             process = SimpleNamespace(pid=123)
+
+            def stop_original(_original, state):
+                state["killed"] = True
+                return [6532]
+
+            original_stop_kwargs = original_stop_kwargs or {"side_effect": stop_original}
             with mock.patch.object(T, "read_config", return_value=cfg), \
-                    mock.patch.object(T, "stop_original_server", return_value=[6532]), \
-                    mock.patch.object(T, "ensure_port_available"), \
+                    mock.patch.object(T, "stop_original_server",
+                                      **original_stop_kwargs) as stop_original_server, \
+                    mock.patch.object(T, "ensure_port_available", **(ensure_kwargs or {})), \
                     mock.patch.object(T, "start_mamay", return_value=(process, 0)), \
                     mock.patch.object(T, "read_server_log", return_value=server_log), \
                     mock.patch.object(T, "wait_for_server", return_value={"data": [{"id": "mamay"}]}), \
@@ -138,6 +230,45 @@ class TestMamayHandoff(unittest.TestCase):
                 self.assertEqual(ran, 1)
                 self.assertFalse(temp_exists)
 
+    def test_restore_runs_only_after_original_server_kill_started(self):
+        no_server = self._run_handoff_case(
+            {"return_value": 0}, original_stop_kwargs={"return_value": []})
+        self.assertEqual(no_server[2], 0)
+
+        stop_failed = self._run_handoff_case(
+            {"return_value": 0},
+            original_stop_kwargs={"side_effect": OSError("inspection failed")})
+        self.assertEqual(stop_failed[0], 1)
+        self.assertEqual(stop_failed[2], 0)
+
+        def killed_then_port_check_fails(_original, state):
+            state["killed"] = True
+            return [6532]
+
+        killed = self._run_handoff_case(
+            {"return_value": 0},
+            original_stop_kwargs={"side_effect": killed_then_port_check_fails},
+            ensure_kwargs={"side_effect": RuntimeError("port timeout")})
+        self.assertEqual(killed[0], 1)
+        self.assertEqual(killed[2], 1)
+
+    def test_keyboard_interrupt_during_temp_cleanup_still_restores_server(self):
+        unlink = Path.unlink
+
+        def interrupt_temp_config(path, *args, **kwargs):
+            if path.name == "temp-config.json":
+                raise KeyboardInterrupt("synthetic cleanup interrupt")
+            return unlink(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "unlink", new=interrupt_temp_config), \
+                mock.patch.object(T.signal, "signal", wraps=T.signal.signal) as signal_call:
+            code, stopped, restored, ran, temp_exists, _log = self._run_handoff_case(
+                {"return_value": 0})
+        self.assertEqual(code, 130)
+        self.assertEqual((stopped, restored, ran), (1, 1, 1))
+        self.assertTrue(temp_exists)
+        signal_call.assert_any_call(T.signal.SIGINT, T.signal.SIG_IGN)
+
     def test_pipeline_timeout_stops_process_tree(self):
         process = mock.Mock()
         process.pid = 4242
@@ -154,6 +285,20 @@ class TestMamayHandoff(unittest.TestCase):
             mock.call(timeout=0.01), mock.call(timeout=2),
         ])
         self.assertEqual(popen.call_args.kwargs["stdin"], subprocess.DEVNULL)
+
+    def test_pipeline_keyboard_interrupt_stops_process_tree(self):
+        process = mock.Mock()
+        process.pid = 4243
+        process.wait.side_effect = [KeyboardInterrupt(), 0]
+        with mock.patch.object(T.subprocess, "Popen", return_value=process), \
+                mock.patch.object(T, "stop_process_tree") as kill, \
+                mock.patch.object(T, "log"):
+            with self.assertRaises(KeyboardInterrupt):
+                T.run_pipeline(["python", "pipeline.py"], 1, 3)
+        kill.assert_called_once_with(4243)
+        self.assertEqual(process.wait.call_args_list, [
+            mock.call(timeout=1.0), mock.call(timeout=3),
+        ])
 
     def test_cleanup_and_restore_tracebacks_preserve_pipeline_failure(self):
         code, stopped, restored, ran, temp_exists, log = self._run_handoff_case(

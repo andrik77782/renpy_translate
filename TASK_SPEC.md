@@ -102,7 +102,7 @@ pipeline.py translate --only "Step 1/*" --limit 200 --force
    - зупиняє process tree поточного сервера 10107;
    - запускає Mamay через llama-server на окремому port 10108, чекає /health;
    - робить короткий smoke-test chat/completions і перевіряє відповідь;
-   - запускає pipeline.py translate --only "Step 1/*" --limit 200 --force (дозволити параметри wrapper для повторного використання, але defaults саме ці);
+   - за замовчуванням запускає pipeline.py translate --only "Step 1/*" --limit 200 (дозволити параметри wrapper для повторного використання); `--force` додається лише явно.
    - у finally зупиняє Mamay process tree, видаляє temp config і відновлює попередню модель через launcher; чекає health і перевіряє /v1/models;
    - пише зрозумілий log у logs/ і повертає ненульовий код при помилці.
 3. test_mamay_handoff.py: narrow tests для temporary config, pipeline args і success/failure restoration без реального GPU.
