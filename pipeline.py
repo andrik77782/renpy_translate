@@ -433,8 +433,9 @@ def slash_gender(text):
 FORMAL_PLAYER = re.compile(
     r"(?<!\w)(?:ви|вас|вам|вами|ваш\w*)(?!\w)", re.IGNORECASE)
 FORMAL_PLURAL = re.compile(
-    r"\b(?:you three|you two|you four|you both|both of you|you all|you guys|"
-    r"you kids|you children|yourselves|each of you|all of you)\b", re.IGNORECASE)
+    r"\b(?:you\s+(?:and\s+\w+|two|three|four|five|both|all|guys|kids|children|people)|"
+    r"of\s+you|yourselves|your\s+(?:group|family|parents|friends|class|team|folks))\b",
+    re.IGNORECASE)
 FORMAL_YOU = re.compile(r"\byou(?:r|rs|rself|rselves)?\b", re.IGNORECASE)
 
 
@@ -452,6 +453,19 @@ def player_formal(text, source, speaker):
 
 COND = re.compile(r"\{/?(?:if|elif|else)\b[^{}]*\}")
 GLUED = re.compile(r"[^\W\d_](?:\{/?(?:if|elif|else)\b[^{}]*\})+(?=[^\W\d_])")
+COND_BRANCH = re.compile(
+    r"\{(?:if|elif|else)(?:=[^{}]*)?\}(?P<body>[^{}]*?)"
+    r"(?=\{(?:/?(?:if|elif|else))(?:=[^{}]*)?\})")
+STRAY_BRANCH = re.compile(r"(?:a|an|the|а|о)", re.IGNORECASE)
+
+
+def stray_branch(text):
+    """Return an article/one-letter conditional branch, or None."""
+    for match in COND_BRANCH.finditer(text):
+        branch = match.group("body")
+        if STRAY_BRANCH.fullmatch(branch):
+            return branch
+    return None
 
 
 def restore(translated, source, tokens, cfg=None, speaker=None):
@@ -484,6 +498,9 @@ def restore(translated, source, tokens, cfg=None, speaker=None):
         raise ValueError("злиплися слова біля умовного тегу")
     if tags_nest(source) and not tags_nest(text):
         raise ValueError("порушено вкладеність тегів")
+    stray = stray_branch(text)
+    if stray is not None:
+        raise ValueError("зайвий артикль/літера в гілці: %s" % stray)
     if gender_enabled(cfg):
         slashed = slash_gender(text)
         if slashed:
@@ -822,6 +839,9 @@ def line_errors(source, current, cfg=None, speaker=None):
     if current in ("", source):
         return []
     errors = []
+    stray = stray_branch(current)
+    if stray is not None:
+        errors.append("зайвий артикль/літера в гілці: %s: %s" % (stray, current))
     if gender_enabled(cfg):
         slashed = slash_gender(current)
         if slashed is not None:

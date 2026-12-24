@@ -1,3 +1,54 @@
+# TASK_SPEC — 2026-12-24 (Gemini API backend у наявному llm-шарі: 429/min_interval/api_key_env + строгий {ukg})
+
+## Контекст
+Користувач обрав Google AI Studio (Free Tier, `gemini-2.5-flash`) як основного перекладача замість локальної Mamay Q4. `pipeline.py` уже говорить OpenAI-сумісним `/chat/completions` (`llm.base_url`, `llm.model`, `llm.temperature`, `llm.json_schema`, `llm.extra_body`, `llm.timeout`), тому окремий Gemini-клієнт НЕ потрібен: Gemini має OpenAI-сумісний endpoint `https://generativelanguage.googleapis.com/v1beta/openai` (той самий шлях `/chat/completions`, `Authorization: Bearer <key>`). Жодних нових залежностей (лишаємось на stdlib, правило 5 PROJECT_GOAL).
+Чого не хватає в `ask_llm` (перевірено): (1) `HTTPError 429` зараз одразу `die()`; (2) немає паузи між запитами (Free Tier RPM-ліміт); (3) `api_key` читається лише з конфіга, не з env; (4) `restore()` не перевіряє, що у `{ukg=...}` рівно 3 непорожні форми (це робить лише `line_errors`, тобто до запису). Усе GPU-free.
+
+## Кроки
+1. `pipeline.py`, `ask_llm(cfg, glossary, payload)`:
+   - **Ключ**: `key = llm.get("api_key")`; якщо порожній і є `llm.get("api_key_env")` — взяти `os.environ.get(name, "").strip()`; якщо env-імʼя задане, а змінна порожня/відсутня → `die("немає API-ключа у змінній середовища %s" % name)`. Якщо не задано ні `api_key`, ні `api_key_env` — як раніше `"none"`. Ключ не потрапляє у `cache_fingerprint` і не друкується.
+   - **429 / 429-like**: у циклі `for attempt in range(attempts)` при `urllib.error.HTTPError` з `e.code == 429`: НЕ `die`, а чекати `Retry-After` (заголовок, float, якщо парситься, інакше `ILLM_RATE_WAIT`), надрукувати `print("Ліміт API (429): пауза %ds, спроба %d/%d" % (...), flush=True)` і `continue`; кількість таких пауз — окремий лічильник `rate_retries = int(llm.get("rate_limit_retries", 8))`, не споживає `attempts`. Після вичерпання — `die` з деталями (як зараз). Поведінка 5xx/URLError — без змін.
+   - **Лімітер запитів**: `min_gap = float(llm.get("min_interval_seconds", 0) or 0)`; перед відправкою запиту витримати паузу, щоб час між стартами запитів був ≥ `min_gap` (модульний `_last_request = time.monotonic()`; `sleep` лише якщо `min_gap > 0`). `0` за замовчуванням — наявна поведінка без змін.
+   - `cache_fingerprint`: не змінювати (base_url/model/temperature/json_schema/extra_body уже там).
+   - **Перевірити**, що `body.update(llm.get("extra_body", {}))` не ламає `response_format`; якщо в `llm` задано `"json_schema": false`, тіло без `response_format` (уже так).
+2. `pipeline.py`, строгий `{ukg=...}` у `restore()`: новий helper `ukg_errors(text)` → список проблемних `{ukg=...}` (кожен має рівно 3 непорожні після `strip()` форми, розділені `|`, без зайвих `|`). Викликати:
+   - у `restore()`: якщо `gender_enabled(cfg)` і список непорожній → `raise ValueError("некоректний {ukg=...} (треба 3 непорожні форми)")` (до цього `{ukg=||}` проходив `GTAG` і не відхилявся; рядок із помилкою має піти в ретрай, а не в файл);
+   - у `line_errors()`: замінити наявний inline-`for arg in re.findall(...)` на цю саму перевірку (повідомлення лишити те саме/еквівалентне). Поведінку для `gender.enabled=false` не змінювати.
+3. `test_pipeline.py` (GPU-free, без мережі — підміняти `urllib.request.build_opener`/`opener.open` і `time.sleep`/`time.monotonic`):
+   - 429: перші два `open` → `HTTPError(..., 429, ..., headers={"Retry-After": "1"})`, третій → валідна JSON-відповідь `{"choices":[{"message":{"content":"{\"translations\":[{\"id\":\"0\",\"uk\":\"Привіт\"}]}"}}]}` → `ask_llm` повертає `{"0": "Привіт"}`, `time.sleep` викликано (≤ перевірити аргумент);
+   - 429 вичерпано (`rate_limit_retries: 1`) → `SystemExit` (die), не нескінченний цикл;
+   - `api_key_env`: через `os.environ` задати ключ → перевірити `Authorization: Bearer <key>` у `Request` (можна захоплювати `req` у фейковому opener); порожня змінна → `SystemExit`;
+   - `min_interval_seconds`: 2 виклики `ask_llm` з фейковим `time.monotonic`/`sleep` → `sleep` викликано з очікуваним значенням ≥ 0; при `0` — `sleep` не викликано;
+   - `restore`/`line_errors`: `{ukg=чол|жін}`, `{ukg=чол||нейтр}`, `{ukg=чол|жін|нейтр|зайве}` → помилка; `{ukg=чол|жін|нейтр}` → ок.
+   Наявні тести (всі, що будуть на момент виконання) не ламати.
+4. Перевірки: `python -m py_compile pipeline.py test_pipeline.py`; `python -m unittest test_pipeline.py test_mamay_handoff.py` — усі OK. `python pipeline.py validate` — без змін (ті самі помилки, що до ТЗ; .rpy не редагувати).
+5. `LAB_LOG.md`: 1 короткий запис. Живі сервери 10107/10108 не чіпати; `config.json` не змінювати (Gemini-конфіг архітектор підготує окремим файлом); git commit/push не робити; `TASK_SPEC.md` не чіпати.
+
+# TASK_SPEC — 2026-12-24 (валідатор «ви»: усунути хибні спрацювання на множині + ловити зайвий артикль у гілці)
+
+## Контекст (живий прогін v2, 09:48–10:11, EXIT=2)
+З новим `player_formal` Mamay Q4 переклав 23/30 рядків (7 невдач: 2×«ви», 2×гола родова форма «йшов»/«бачив», 2×слеш «уявив/уявила», «здригнувся/здригнулась», 1×«ви» — `{ukg=…}` не з'явився жодного разу; деталі в `logs/mamay_handoff.log`). `validate` після прогону дав 10 помилок, і **3 з них — хибні спрацювання** нового детектора на цілком законній множині:
+- рядок 259: `Neither of you said…` → «Жоден із вас не сказав» — легітимно (множина «вас»);
+- рядок 715: `the canopy your group walked under` → «під яким пройшла ваша група» — легітимно;
+- рядок 889: `every one of you would be going…` → «всі ви підете…» — легітимно.
+Також Mamay знову лишив зайвий артикль у гілці (`{else}а{/else}` у `fall_end1.rpy`, рядок 7/§id 3), чого валідатор не ловить, хоч правило в SYSTEM є.
+
+## Кроки (GPU-free; рядки .rpy не редагувати)
+1. `pipeline.py`: розширити `FORMAL_PLURAL` (множинні англійські маркери, за яких «ви/вас/ваші» в оповідача — НЕ помилка):
+   - будь-яке `of you` (`\bof\s+you\b` — покриває both/all/neither/every one/none/one/two… of you);
+   - `you and <word>`, `you two|three|four|five|both|all|guys|kids|children|people`;
+   - `yourselves`, `each of you`, `all of you`;
+   - присвійні групові: `your group`, `your family`, `your parents`, `your friends`, `your class`, `your team`, `your folks`.
+   Наявні тести не ламати.
+2. Новий детектор зайвого артикля/однолітерної гілки `stray_branch(text)` у `pipeline.py`: шукає у відновленому тексті `{if=…}`/`{elif=…}`/`{else}`-гілку, вміст якої — рівно один символ: латинські `a`, `an`, `the` (як слова) або кирилична `а`/`о` (напр. `{else}а{/else}`, `{if=…}a{/if}`). Легітимні однолітерні українські слова (`я`, `і`, `в`, `у`, `з`) і порожня гілка `{else}{/else}` — НЕ помилка. Викликати в `restore()` (raise ValueError «зайвий артикль/літера в гілці: …») і `line_errors()`. НЕ залежить від `gender_enabled` (перевіряти завжди, як `tags_nest`).
+3. Unit-тести в `test_pipeline.py`:
+   - хибні спрацювання `line_errors(source, uk, cfg, "narrator")` на реальних рядках 259, 715, 889 → НЕ порожні → тепер ПОРОЖНЬО (0 помилок);
+   - справжні «ви» (id 1, 2, 29 з прогону v2: «Звісно, ви йшли тим самим шляхом…», «Що ви робили стільки тижнів?!…») → далі помилка;
+   - `stray_branch`: реальний рядок id 3 `…{else}а{/else} вкритому…` → помилка/відмова `restore`; `{else}{/else}` → ок; `{if=x}я{else}він{/if}` → ок; `{if=x}a {/if}word` → ок (це не ціла гілка).
+   Усі 73 тести + нові — OK.
+4. Перевірки: `python -m py_compile pipeline.py test_pipeline.py`; `python -m unittest test_pipeline.py test_mamay_handoff.py`; `python pipeline.py validate` (GPU-free) — очікувано: 3 хибні «ви» зникнуть, натомість з'явиться 1 помилка зайвого артикля в рядку 7 `fall_end1.rpy`; підсумок ~8 помилок. Числа зафіксувати.
+5. `LAB_LOG.md`: 1 короткий запис. Живі сервери 10107/10108 не чіпати; git commit/push не робити; `TASK_SPEC.md` не чіпати.
+
 # TASK_SPEC — 2026-12-24 (живий прогін ctx 8192: Mamay перейшов на «ви» — правило + валідатор)
 
 ## Контекст (живий прогін 09:34–09:40, EXIT=0)

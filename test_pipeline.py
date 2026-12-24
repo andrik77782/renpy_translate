@@ -451,6 +451,76 @@ class Test(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "звертання «ви» до гравця замість «ти»"):
             P.restore("На мить ви уявили…", source, tokens, speaker="narrator")
 
+    def test_player_formal_plural_real_lines(self):
+        rows = (
+            (
+                "You didn't get why she was that bothered. Neither of you said {i}when{/i} it'd happen.",
+                "Тобі не було зрозуміло, чому вона так переймається. Жоден із вас не сказав{i}, коли це станеться{/i}.",
+            ),
+            (
+                "Qiu tipped his own head back. He stared at the canopy your group walked under, and scooted{if=s1end.using_wheels and prologue.ride!='scooter'}, and also {if=prologue.ride!='bike'}skated{else}biked{/else}{/if} under.",
+                "Цю закинув голову назад. Він дивився на навіс, під яким пройшла ваша група, і проїхав на самокаті{if=s1end.using_wheels and prologue.ride!='scooter'}, а також {if=prologue.ride!='bike'}поковзався{else}проїхав на велосипеді{/else}{/if} під ним.",
+            ),
+            (
+                "Well, either way, that meant every one of you would be going to the dance hall. [qiu.nickname]'s parents had already promised to drive you. You couldn't miss it.",
+                "Отже, так чи інакше, це означало, що всі ви підете до танцювального залу. Батьки [qiu.nickname] уже пообіцяли підвезти вас. Ви не могли це пропустити.",
+            ),
+        )
+        for source, current in rows:
+            with self.subTest(source=source[:45]):
+                self.assertEqual(P.line_errors(source, current, None, "narrator"), [])
+
+    def test_player_formal_real_singular_lines(self):
+        rows = (
+            (
+                "It wasn't unusual for three very different people to leave at the exact same time. Obviously, you'd be going the same way.",
+                "Не було нічого незвичайного в тому, що троє дуже різних людей вирушили додому одночасно. Звісно, ви йшли тим самим шляхом.",
+            ),
+            (
+                "It was one of those unusual afternoons where three very different people left at the exact same time, and obviously you'd be going the same way.",
+                "Був один із тих незвичайних днів, коли троє дуже різних людей вирушили додому одночасно, і, звісно, ви йшли тим самим шляхом.",
+            ),
+            (
+                "What had you done for that many weeks?! You couldn't remember a lot of specifics off the top of your head. It mushed together into flashes of a classroom, a bedroom, and {if=prologue.forest_opinion=='like'}forest paths{else}sidewalks{/else}.",
+                "Що ви робили стільки тижнів?! Ви не могли згадати багато конкретики з голови. Все злилося в спогади про клас, спальню і {if=prologue.forest_opinion=='like'}лісові стежки{else}тротуари{/else}.",
+            ),
+        )
+        for source, current in rows:
+            with self.subTest(source=source[:45]):
+                errors = P.line_errors(source, current, None, "narrator")
+                self.assertTrue(any("замість «ти»" in error for error in errors), errors)
+
+    def test_stray_branch(self):
+        source = ("Tamarack drifted down the road on {if=mix.tam_sticker or wheels_moment.played}her{else}a{/else} "
+                  "sticker-covered scooter.")
+        current = ("Тамарак пливла дорогою на {if=mix.tam_sticker or wheels_moment.played}своєму{else}а{/else} "
+                   "вкритому наліпками скутері.")
+        disabled = {"gender": {"enabled": False}}
+        _, tokens = P.protect(source)
+        self.assertEqual(P.stray_branch(current), "а")
+        self.assertTrue(any("зайвий артикль/літера в гілці" in error
+                            for error in P.line_errors(source, current, disabled, "narrator")))
+        masked_current, _ = P.protect(current)
+        with self.assertRaisesRegex(ValueError, "зайвий артикль/літера в гілці"):
+            P.restore(masked_current, source, tokens, disabled, "narrator")
+
+        accepted = (
+            ("{if=x}her{else}a{/else}", "{if=x}її{else}{/else}"),
+            ("{if=x}he{else}she{/if}", "{if=x}я{else}він{/if}"),
+            ("{if=x}the {/if}word", "{if=x}a {/if}word"),
+        )
+        for accepted_source, accepted_current in accepted:
+            with self.subTest(current=accepted_current):
+                _, tokens = P.protect(accepted_source)
+                self.assertIsNone(P.stray_branch(accepted_current))
+                masked_current, _ = P.protect(accepted_current)
+                P.restore(masked_current, accepted_source, tokens, disabled)
+                self.assertFalse(any("зайвий артикль/літера в гілці" in error
+                                     for error in P.line_errors(accepted_source, accepted_current, disabled)))
+        for branch in ("a", "an", "the", "а", "о"):
+            with self.subTest(branch=branch):
+                self.assertEqual(P.stray_branch("{if=x}%s{/if}" % branch), branch)
+
     def test_gender_skip_restore(self):
         source = "You're here again."
         _, tokens = P.protect(source)
