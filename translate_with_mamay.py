@@ -878,26 +878,22 @@ def wait_for_restored_model(base_url, timeout, expected_values, initial_payload=
 
 
 def start_restore_launcher(launcher):
-    """Launch the restore batch in a separate minimized, detached console.
+    """Launch the restore batch without waiting for its console or `pause`.
 
-    DEVNULL for every inherited stream is important: the batch ends with pause,
-    and an inherited/closed console handle can otherwise leave a dangling cmd.exe.
-    The new cmd starts a minimized console; the batch itself remains the only
-    owner of the restored server.
+    On Windows the outer cmd has only DEVNULL handles, while `start` creates a
+    separate, visible console for the inner cmd.  The inner `< nul` gives the
+    batch's `pause` an immediate EOF; basalt keeps the new console's live
+    stdout/stderr instead of inheriting the wrapper's pipes.
     """
     if os.name == "nt":
-        # CREATE_NEW_CONSOLE detaches the batch from the wrapper's console;
-        # STARTUPINFO minimizes that console like Start-Process -WindowStyle Minimized.
-        # Unlike `start /min`, the child keeps the DEVNULL stdin handle, so pause gets
-        # EOF and does not leave a second cmd.exe waiting for a key.
-        startup = subprocess.STARTUPINFO()
-        startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-        startup.wShowWindow = 6  # SW_MINIMIZE
-        flags = subprocess.CREATE_NEW_CONSOLE | subprocess.CREATE_NEW_PROCESS_GROUP
+        # Do not use /MIN or CREATE_NO_WINDOW: the restored server must be visible.
+        # Quote both the executable and inner command to preserve paths with spaces.
+        inner = 'cmd.exe /c ""%s" < nul"' % str(launcher)
+        command = 'cmd.exe /c start "" %s' % inner
         return subprocess.Popen(
-            ["cmd.exe", "/c", str(launcher)], cwd=str(launcher.parent),
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            creationflags=flags, startupinfo=startup, close_fds=True,
+            command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP, close_fds=True,
         )
     return subprocess.Popen(
         [str(launcher)], cwd=str(launcher.parent), stdin=subprocess.DEVNULL,

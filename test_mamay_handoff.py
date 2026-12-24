@@ -359,26 +359,47 @@ class TestMamayHandoff(unittest.TestCase):
         self.assertGreaterEqual(messages.count("Traceback"), 2)
         self.assertIn("Invalid argument", messages)
 
-    def test_restore_launcher_is_detached_minimized_with_devnull(self):
+    def test_restore_launcher_opens_visible_console_with_nul_stdin(self):
         with tempfile.TemporaryDirectory() as directory:
             launcher = Path(directory) / "restore.bat"
             launcher.write_text("@echo off\r\npause\r\n", encoding="utf-8")
+            process = mock.Mock()
             with mock.patch.object(T.os, "name", "nt"), \
-                    mock.patch.object(T.subprocess, "Popen") as popen, \
-                    mock.patch.object(T.subprocess, "STARTUPINFO", lambda: SimpleNamespace(
-                        dwFlags=0, wShowWindow=0), create=True), \
-                    mock.patch.object(T.subprocess, "STARTF_USESHOWWINDOW", 1, create=True), \
-                    mock.patch.object(T.subprocess, "CREATE_NEW_CONSOLE", 0x10, create=True), \
+                    mock.patch.object(T.subprocess, "Popen", return_value=process) as popen, \
                     mock.patch.object(T.subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200, create=True):
-                T.start_restore_launcher(launcher)
+                result = T.start_restore_launcher(launcher)
+            self.assertIs(result, process)
             command = popen.call_args.args[0]
             kwargs = popen.call_args.kwargs
-            self.assertEqual(command, ["cmd.exe", "/c", str(launcher)])
+            self.assertEqual(
+                command, 'cmd.exe /c start "" cmd.exe /c ""%s" < nul"' % str(launcher))
+            self.assertNotIn("/MIN", command.upper())
             self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
             self.assertEqual(kwargs["stdout"], subprocess.DEVNULL)
-            self.assertTrue(kwargs["creationflags"] & 0x10)
-            self.assertTrue(kwargs["creationflags"] & 0x200)
-            self.assertEqual(kwargs["startupinfo"].wShowWindow, 6)
+            self.assertEqual(kwargs["stderr"], subprocess.DEVNULL)
+            self.assertEqual(kwargs["creationflags"], 0x200)
+            self.assertFalse(kwargs["creationflags"] & getattr(
+                T.subprocess, "CREATE_NO_WINDOW", 0x08000000))
+            self.assertNotIn("startupinfo", kwargs)
+            self.assertTrue(kwargs["close_fds"])
+            process.wait.assert_not_called()
+
+    def test_restore_launcher_posix_behavior_unchanged(self):
+        with tempfile.TemporaryDirectory() as directory:
+            launcher = Path(directory) / "restore.sh"
+            launcher.write_text("#!/bin/sh\n", encoding="utf-8")
+            process = mock.Mock()
+            with mock.patch.object(T.os, "name", "posix"), \
+                    mock.patch.object(T.subprocess, "Popen", return_value=process) as popen:
+                result = T.start_restore_launcher(launcher)
+            self.assertIs(result, process)
+            self.assertEqual(popen.call_args.args[0], [str(launcher)])
+            kwargs = popen.call_args.kwargs
+            self.assertEqual(kwargs["cwd"], str(launcher.parent))
+            self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
+            self.assertEqual(kwargs["stdout"], subprocess.DEVNULL)
+            self.assertEqual(kwargs["stderr"], subprocess.DEVNULL)
+            self.assertTrue(kwargs["start_new_session"])
             self.assertTrue(kwargs["close_fds"])
 
     def test_restore_original_verifies_health_models_and_model(self):

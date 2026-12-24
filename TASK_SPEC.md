@@ -1,3 +1,18 @@
+# TASK_SPEC — 2026-12-24 (видиме вікно відновленого Nemo у restore_launcher)
+
+## Мета
+Після Mamay-handoff відновлений Nemo (`start_basalt_10107.bat`) має запускатися у **видимому вікні консолі з живим виводом** (щоб користувач бачив швидкості/логи basalt), а не з порожнім вікном із DEVNULL. Користувач прямо попросив: «в наступний раз запускай так щоб я бачив швидкості».
+
+## Вимоги до зміни `translate_with_mamay.py` (`start_restore_launcher`)
+1. На Windows: запускати launcher так, щоб basalt писав у **видиме** консольне вікно (не DEVNULL для stdout/stderr), але:
+   - wrapper не має блокуватися на `pause` у кінці bat — stdin дочірнього cmd має бути NUL (напр. `< nul` або DEVNULL), щоб після зупинки сервера вікно закривалося саме;
+   - wrapper не має успадковувати власні std-хендли в дочірній процес (щоб не ловити `OSError(22)`/0xC0000142 і не тримати пайп відкритим, коли wrapper завершується): зовнішній запуск через `cmd.exe /c start "" ...` або еквівалент із `DETACHED_PROCESS`/`CREATE_NEW_PROCESS_GROUP` + DEVNULL для самого launcher-процесу; вікно не мінімізоване (`/MIN` прибрати), cwd = тека launcher-а не обов'язково (bat сам робить `cd /d "%~dp0"`).
+   - Порт/health/models-полінг (`restore_original`) і `wait_for_restored_model` лишити без змін; якщо можна — додати в лог рядок із фактичним способом запуску (видиме вікно).
+   - На не-Windows — попередня поведінка.
+2. GPU-free тести в `test_mamay_handoff.py`: перевірити, що на Windows `start_restore_launcher` викликає Popen із видимим запуском (без `CREATE_NO_WINDOW`/не DEVNULL для дочірнього basalt; stdin NUL) і повертається одразу; наявні тести не ламати. Не запускати справжній basalt/launcher на 10107 під час unit-тестів (можна підмінювати Popen/launcher фейковим .bat, як у наявних тестах).
+3. Перевірки: `python -m py_compile translate_with_mamay.py test_mamay_handoff.py`; `python -m unittest test_mamay_handoff.py test_pipeline.py` — усі OK.
+4. `LAB_LOG.md`: 1 короткий запис. Живі сервери/launcher на 10107/10108 не запускати/не зупиняти; git commit/push не робити; `TASK_SPEC.md` не чіпати.
+
 # TASK_SPEC — 2026-12-24 (Mamay Q4: context 8192, критичні фікси валідатора/промпта/wrapper)
 
 ## Контекст
