@@ -1,3 +1,22 @@
+# TASK_SPEC — 2026-12-25 (правило проєкту: не перекладати через Nemo)
+
+## Завдання `@coder`
+1. Створити в корені `D:\llm\renpy_translate` файл `AGENTS.md` (зараз його немає) як основний файл правил проєкту. Додати туди короткий розділ **«Backend для перекладу»** з обов’язковим правилом українською:
+   - для live translation цього проєкту **Nemo не використовується** (`nemochonk-nano-95b-a7b-uncensored-mxfp4`, порт `10107`);
+   - live translation запускати через Mamay-handoff (`translate_with_mamay.py`) або інший backend, який користувач явно обрав і налаштував у `config.json`;
+   - Nemo допускається лише для окремих порівнянь/інших задач, але не для запису перекладів проєкту.
+2. Не змінювати `pipeline.py`, `config.json`, `glossary.json`, `.rpy`, `cache/translations.jsonl`, тести й `TASK_SPEC.md`. Живий переклад, Mamay, lint/build і GUI не запускати. Commit/push не робити.
+3. Дописати один короткий запис про створення правила в `LAB_LOG.md`. Поверни стислий звіт українською з шляхом до `AGENTS.md`.
+# TASK_SPEC — 2026-12-25 (живий Nemo: продовження prologue5b, 40 рядків)
+
+## Мета
+Після GPU-free фіксу валідатора продовжити реальний переклад без зміни backend: використати вже запущений Nemo на `127.0.0.1:10107`, без Mamay і без перезапуску серверів. Це маленький контрольний крок перед подальшим Step 1.
+
+## Завдання `@coder`
+1. Не редагувати production code, `config.json`, `glossary.json` і тестів. Не використовувати `--force`; не зупиняти/не перезапускати Nemo, Gemma чи Mamay.
+2. Запустити system Python: `python pipeline.py translate --only "Step 1/prologue5b.rpy" --limit 40`. Пайплайн сам оновить лише відповідні `.rpy` і `cache/translations.jsonl`.
+3. Після успішного запуску виконати GPU-free `python pipeline.py validate` і `python pipeline.py scan --only "Step 1/prologue5b.rpy"`; зафіксувати exit codes, кількість нових/усіх перекладених рядків і помилок validate.
+4. Додати короткий запис у `LAB_LOG.md`. Не робити commit/push; `TASK_SPEC.md` не чіпати. Поверни стислий звіт українською з тривалістю, failures і шляхом до змін.
 # TASK_SPEC — 2026-12-24 (GPU-free фікс множинного «ви» у fall_end1)
 
 ## Контекст

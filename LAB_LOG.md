@@ -85,3 +85,11 @@ Gemma запущено через видимий C:\basalt090\start_basalt_10109
 Змінені pipeline.py, test_pipeline.py і LAB_LOG.md; config.json, glossary.json, .rpy, cache/translations.jsonl, TASK_SPEC.md і живі сервери 10107/10108/10109 не змінювалися; живий переклад, Mamay, lint/build і GUI не запускалися, commit/push немає.
 Перевірки OK (system Python): python -m py_compile pipeline.py test_pipeline.py; python -m unittest test_pipeline.py test_gemini_pool.py test_mamay_handoff.py — 95 тестів OK. Помилок під час виконання не виникло.
 Статус: OK для GPU-free коду й тестів; .rpy не редагувалися.
+2026-12-25 Живий Nemo 10107: python pipeline.py translate --only "Step 1/prologue5b.rpy" --limit 40 без --force — exit 0 за 150.104 s, прогрес 40/40, failures 0; нові 40 рядків, усього у файлі 807/1362.
+python pipeline.py validate — exit 0 за 21.948 s, помилок 0, неперекладених 47578; python pipeline.py scan --only "Step 1/prologue5b.rpy" — exit 0.
+Оновлені пайплайном workspace/game/tl/ukrainian/Step 1/prologue5b.rpy й cache/translations.jsonl; TASK_SPEC.md, код, config.json, glossary.json і тести не редагувалися; Nemo не зупиняли/не перезапускали, Mamay/Gemma не використовували, commit/push немає.
+Статус: OK для живого прогону, validate й scan; якість перекладу потребує редакторської перевірки.
+2026-12-25 Документація: створено кореневий `AGENTS.md` із обов’язковим розділом «Backend для перекладу»: Nemo не використовується для live translation проєкту; живий переклад — через Mamay-handoff або явно обраний/налаштований backend.
+Змінені мною лише `AGENTS.md` і `LAB_LOG.md`; код, config, тести, `.rpy`, cache, глосарій і `TASK_SPEC.md` не змінювалися; живий переклад, Mamay, lint/build, GUI, commit/push не виконувалися.
+Перевірки: documentation-only, збірка/тести не запускалися; помилок під час створення правил не виникло. Статус: OK.
+
