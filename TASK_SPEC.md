@@ -1,3 +1,16 @@
+# TASK_SPEC — 2026-12-25 (зафіксувати Gemma 4 live: json_schema + reasoning_budget_tokens 1024 у документації)
+
+## Контекст
+Живий конфіг .mamay-config-gemma-live.json (gitignored) уже має "json_schema": true і "extra_body": {"reasoning_budget_tokens": 1024} — commit fff7a11; перевірено: 100 рядків за 62.7 с (~0.6 с/рядок) замість ~16-23 с. Треба зафіксувати це правило в документації, щоб налаштування не загубилось при перестворенні gitignored конфігу.
+
+## Завдання @coder
+1. AGENTS.md, розділ "Backend для перекладу": додати короткі фіксовані параметри живого Gemma 4 10109:
+   - launcher C:/basalt090/start_basalt_10109.bat: 26B A4B, --kv fp8, --max-context 65465, --vram-reserve-mib 512, --grammar;
+   - llm у .mamay-config-gemma-live.json: model gemma4-un, base_url http://127.0.0.1:10109/v1, temperature 0.3, json_schema true, extra_body {"reasoning_budget_tokens": 1024};
+   - пояснення одним рядком: без reasoning_budget_tokens модель витрачає ~47K reasoning-токенів на батч (~190 с); з budget 1024 — ~0.6 с/рядок.
+2. Не змінювати код, тести, .rpy, cache, glossary, config.json, .mamay-config-*.json.
+3. Дописати короткий рядок у LAB_LOG.md про документацію. Сервери/тести не запускати; commit/push не робити.
+
 # TASK_SPEC — 2026-12-25 (Gemma 4: обмеження reasoning_budget_tokens + json_schema)
 
 ## Діагноз (виміри архітектора на 4 рядках, prologue5b)

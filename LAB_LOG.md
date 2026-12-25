@@ -127,3 +127,6 @@ python pipeline.py validate — exit 0 за 21.948 s, помилок 0, непе
 Змінені лише .mamay-config-gemma-live.json і LAB_LOG.md; config.json, інші .mamay-config-*.json, .rpy, cache, glossary, код і тести не змінювалися.
 Перевірки OK: python -m json.tool .mamay-config-gemma-live.json — exit 0; git check-ignore .mamay-config-gemma-live.json — exit 0. Сервери/LLM/переклад не запускалися; commit/push не робилися.
 Статус: OK.
+2026-12-25 Документація: зафіксовано live-параметри Gemma 4 10109 (26B A4B, fp8, 65465, VRAM reserve 512, grammar; json_schema + reasoning_budget_tokens 1024) в AGENTS.md.
+Змінені лише AGENTS.md і LAB_LOG.md; код, тести, конфіги, .rpy, cache та glossary не змінювалися; сервери/тести не запускалися, commit/push немає.
+Перевірки: documentation-only; помилок під час редагування не виникло. Статус: OK.
