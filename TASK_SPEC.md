@@ -1,3 +1,19 @@
+# TASK_SPEC — 2026-12-25 (Gemma 4: обмеження reasoning_budget_tokens + json_schema)
+
+## Діагноз (виміри архітектора на 4 рядках, prologue5b)
+usage завершеного запиту показав: completion_tokens ~47 900, з них reasoning_tokens ~47 650 (reasoning_wrap_up=budget), а сама відповідь ~250 токенів. Саме тому батч із 20 рядків триває ~190 с. Заміри:
+- поточна конфігурація (json_schema false, без обмежень): 166.7 s, completion 47939 (reasoning 47652)
+- response_format json_schema + extra_body enable_thinking false: 1.8 s, completion 249 (reasoning 0)
+- json_schema + extra_body reasoning_budget_tokens 1024: 5.7 s, completion 1293 (reasoning 1024)
+- json_schema + extra_body reasoning_budget_tokens 256: 2.6 s, completion 501 (reasoning 256)
+Обрано variant: json_schema=true + reasoning_budget_tokens=1024 (швидко і модель все ще «думає» трохи).
+
+## Завдання @coder
+1. У .mamay-config-gemma-live.json у блоці "llm": "json_schema": false -> true; "extra_body": {} -> {"reasoning_budget_tokens": 1024}. Інші поля не змінювати (model gemma4-un, base_url 10109, temperature 0.3, timeout 1800, min_interval_seconds 0; top-level batch_size 20, retries 2 без змін).
+2. Не змінювати config.json, інші .mamay-config-*.json, .rpy, cache, glossary, pipeline.py, тести.
+3. Перевірити python -m json.tool .mamay-config-gemma-live.json і git check-ignore .mamay-config-gemma-live.json (обидва exit 0), дописати короткий рядок у LAB_LOG.md.
+4. Сервери/LLM/переклад не запускати; commit/push не робити.
+
 # TASK_SPEC — 2026-12-25 (повторний переклад лише невідомих/Nemo рядків через Gemma)
 
 ## Контекст

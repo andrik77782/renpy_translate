@@ -123,3 +123,7 @@ python pipeline.py validate — exit 0 за 21.948 s, помилок 0, непе
 Змінені pipeline.py, test_pipeline.py і LAB_LOG.md; config.json, .rpy, cache/translations.jsonl, glossary.json і TASK_SPEC.md не змінювалися; сервери/LLM не запускалися, commit/push немає.
 Перевірки OK (system Python): python -m py_compile pipeline.py test_pipeline.py — exit 0; python -m unittest test_pipeline.py test_gemini_pool.py test_mamay_handoff.py — 102 тести OK.
 Статус: OK.
+2026-12-25 Gemma 4 live-конфіг: у блоці llm змінено json_schema false → true й extra_body {} → {"reasoning_budget_tokens": 1024}; решта налаштувань без змін.
+Змінені лише .mamay-config-gemma-live.json і LAB_LOG.md; config.json, інші .mamay-config-*.json, .rpy, cache, glossary, код і тести не змінювалися.
+Перевірки OK: python -m json.tool .mamay-config-gemma-live.json — exit 0; git check-ignore .mamay-config-gemma-live.json — exit 0. Сервери/LLM/переклад не запускалися; commit/push не робилися.
+Статус: OK.
