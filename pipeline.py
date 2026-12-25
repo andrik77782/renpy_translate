@@ -1,5 +1,5 @@
 """Ren'Py en->uk localization pipeline. Stdlib only, Python 3.9+."""
-import argparse, fnmatch, hashlib, json, os, pickle, re, shutil, subprocess, sys, time
+import argparse, csv, fnmatch, hashlib, json, os, pickle, re, shutil, subprocess, sys, time
 import urllib.request, urllib.error, zipfile, zlib, io
 from pathlib import Path
 
@@ -559,6 +559,45 @@ def load_cache(path):
     return cache
 
 
+def manual_cache_path(cfg):
+    return Path(cfg["cache"]).parent / "manual.jsonl"
+
+
+def load_manual(path):
+    """Load key-based manual overrides; the last valid JSONL row wins."""
+    manual = {}
+    path = Path(path)
+    if not path.exists():
+        return manual
+    for raw_line in path.read_bytes().splitlines():
+        try:
+            row = json.loads(raw_line.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            continue
+        if (isinstance(row, dict)
+                and all(isinstance(row.get(field), str) for field in ("key", "uk"))):
+            manual[row["key"]] = row["uk"]
+    return manual
+
+
+def append_manual(path, rows):
+    """Append manual overrides without rewriting existing review history."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a+b") as f:
+        f.seek(0, os.SEEK_END)
+        if f.tell():
+            f.seek(-1, os.SEEK_END)
+            if f.read(1) != b"\n":
+                f.seek(0, os.SEEK_END)
+                f.write(b"\n")
+        for row in rows:
+            data = {"key": row["key"], "uk": row["uk"]}
+            f.write((json.dumps(data, ensure_ascii=False) + "\n").encode("utf-8"))
+        f.flush()
+        os.fsync(f.fileno())
+
+
 def save_cache(path, rows, fingerprint):
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a+b") as f:
@@ -791,6 +830,174 @@ def tl_files(cfg, only=None):
             yield p, rel
 
 
+def translation_index(cfg, only=None):
+    index = {}
+    for path, rel in tl_files(cfg, only):
+        for it in parse(read_text(path))[1]:
+            index.setdefault(it.key, []).append((rel, it))
+    return index
+
+
+def review_config_label(path):
+    if path is None:
+        return "?"
+    try:
+        return path.resolve().relative_to(ROOT).as_posix()
+    except (OSError, ValueError):
+        return path.name
+
+
+def review_config_candidates(cfg, args):
+    """Read existing JSON configs without changing them."""
+    paths = []
+    configured = getattr(args, "config", None)
+    if configured:
+        paths.append(Path(configured).resolve())
+    for pattern in ("*.json", ".mamay-config-*.json"):
+        paths.extend(ROOT.glob(pattern))
+    if not configured:
+        paths.append(None)  # direct cmd_review callers may supply an in-memory cfg
+    seen, candidates = set(), []
+    for path in paths:
+        if path is None:
+            candidates.append((None, cfg))
+            continue
+        try:
+            resolved = path.resolve()
+            if str(resolved) in seen:
+                continue
+            seen.add(str(resolved))
+            raw = json.loads(resolved.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(raw, dict) or not isinstance(raw.get("llm"), dict):
+            continue
+        candidate = dict(raw)
+        base = resolved.parent
+        for key in ("game_dir", "sdk_dir", "workspace", "cache", "glossary",
+                    "fonts_dir", "build_dir", "unrpyc", "test_game_dir"):
+            if candidate.get(key):
+                p = Path(candidate[key])
+                candidate[key] = p if p.is_absolute() else base / p
+        candidates.append((resolved, candidate))
+    return candidates
+
+
+def review_fingerprints(candidates, rels):
+    """Map cache fingerprints to config/model using file-specific glossaries."""
+    fingerprints = {}
+    for path, candidate in candidates:
+        llm = candidate.get("llm", {})
+        if not all(isinstance(llm.get(key), str) and llm.get(key)
+                   for key in ("base_url", "model")):
+            continue
+        try:
+            glossary_name = candidate.get("glossary")
+            glossary_path = Path(glossary_name) if glossary_name else None
+            glossary = (read_text(glossary_path)
+                        if glossary_path and glossary_path.exists() else "{}")
+            json.loads(glossary)  # match translate's fail-early behavior
+            for rel in rels:
+                fingerprint = cache_fingerprint(
+                    candidate, glossary + "\nCurrent script file: " + rel)
+                fingerprints.setdefault(
+                    fingerprint, (review_config_label(path), llm["model"]))
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, SystemExit):
+            continue
+    return fingerprints
+
+
+def cmd_review(cfg, args):
+    cache_path = Path(cfg["cache"])
+    rows = []
+    if cache_path.exists():
+        for raw_line in cache_path.read_bytes().splitlines():
+            try:
+                row = json.loads(raw_line.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                continue
+            if (isinstance(row, dict)
+                    and all(isinstance(row.get(field), str)
+                            for field in ("key", "uk", "fp"))):
+                rows.append(row)
+    only = getattr(args, "only", None) or None
+    index = translation_index(cfg, only) if rows else {}
+    selected = []
+    for row in rows:
+        candidates = index.get(row["key"], [])
+        if only and not candidates:
+            continue
+        rel, it = candidates[0] if candidates else ("?", None)
+        selected.append((row, rel, it))
+    rels = sorted({rel for _row, rel, _it in selected if rel != "?"})
+    fingerprints = review_fingerprints(review_config_candidates(cfg, args), rels)
+    output = Path(getattr(args, "out", None) or ROOT / "logs" / "cache_review.tsv")
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, delimiter="\t", lineterminator="\n")
+    writer.writerow(["key", "file", "speaker", "en", "uk", "fp", "model", "config"])
+    for row, rel, it in selected:
+        model, config = "?", "?"
+        # fingerprints stores (config, model); keep the TSV column order explicit.
+        config, model = fingerprints.get(row["fp"], ("?", "?"))
+        writer.writerow([
+            row["key"], rel, it.speaker if it else "?", it.source if it else "?",
+            row["uk"], row["fp"], model, config,
+        ])
+    write_atomic(output, buffer.getvalue())
+    print("review: %d рядків -> %s" % (len(selected), output))
+
+
+def cmd_import_review(cfg, args):
+    filename = getattr(args, "file", None)
+    if not filename:
+        die("import-review потребує FILE.tsv")
+    try:
+        with open(filename, encoding="utf-8-sig", newline="") as f:
+            reader = csv.DictReader(f, delimiter="\t")
+            fields = reader.fieldnames
+            if not fields:
+                print("import-review: imported=0 rejected=0")
+                return
+            if "key" not in fields or "uk" not in fields:
+                die("TSV потребує щонайменше колонки key і uk")
+            rows = list(reader)
+    except OSError as e:
+        die("не вдалося прочитати %s: %s" % (filename, e))
+    if not rows:
+        print("import-review: imported=0 rejected=0")
+        return
+    index = translation_index(cfg, getattr(args, "only", None) or None)
+    valid, rejected = [], 0
+    for number, row in enumerate(rows, 2):
+        key, uk = row.get("key") or "", row.get("uk")
+        reason = None
+        if not key or not isinstance(uk, str):
+            reason = "потрібні непорожній key і uk"
+        else:
+            candidates = index.get(key, [])
+            file_name = (row.get("file") or "").replace("\\", "/")
+            if file_name and file_name != "?":
+                candidates = [entry for entry in candidates if entry[0] == file_name]
+            if not candidates:
+                reason = "key не знайдено в .rpy"
+            else:
+                _rel, it = candidates[0]
+                errors = line_errors(it.source, uk, cfg, it.speaker)
+                if errors:
+                    reason = "; ".join(errors)
+        if reason is not None:
+            rejected += 1
+            print("import-review: відхилено рядок %d (%s): %s"
+                  % (number, key or "?", reason))
+            continue
+        valid.append({"key": key, "uk": uk})
+    if valid:
+        append_manual(manual_cache_path(cfg), valid)
+    print("import-review: imported=%d rejected=%d" % (len(valid), rejected))
+    if not valid:
+        sys.exit(2)
+
+
 def cmd_translate(cfg, args):
     if args.limit is not None and args.limit < 0:
         die("--limit має бути >= 0")
@@ -798,6 +1005,7 @@ def cmd_translate(cfg, args):
     if type(retries) is not int or retries < 1:
         die("retries має бути цілим числом не менше 1")
     cache = load_cache(cfg["cache"])
+    manual = load_manual(manual_cache_path(cfg))
     glossary = read_text(cfg["glossary"]) if cfg["glossary"].exists() else "{}"
     json.loads(glossary)  # fail early on a typo
     size = cfg.get("batch_size", 20)
@@ -809,7 +1017,16 @@ def cmd_translate(cfg, args):
         file_glossary = glossary + "\nCurrent script file: " + rel
         fingerprint = cache_fingerprint(cfg, file_glossary)
         lines, items = parse(read_text(path))
-        todo = [it for it in items if args.force or not it.done]
+        manual_values, manual_keys = {}, set()
+        for it in items:
+            uk = manual.get(it.key)
+            if uk is None or line_errors(it.source, uk, cfg, it.speaker):
+                continue
+            manual_keys.add(it.key)
+            if not it.done or it.current != uk:
+                manual_values[it.key] = uk
+        todo = [it for it in items
+                if (args.force or not it.done) and it.key not in manual_keys]
         values = {it.key: it.source for it in todo if not translatable(it.source)}
         todo = [it for it in todo if it.key not in values]
         if not args.force:
@@ -820,6 +1037,7 @@ def cmd_translate(cfg, args):
                     hits[it.key] = cached
             values.update(hits)
             todo = [it for it in todo if it.key not in hits]
+        values.update(manual_values)
         todo = todo[:int(budget) if budget != float("inf") else None]
         budget -= len(todo)
         file_failures = []
@@ -838,7 +1056,7 @@ def cmd_translate(cfg, args):
         if values:
             # Re-read so that edits made while the model was working are not lost.
             fresh_lines, fresh = parse(read_text(path))
-            allowed = {it.key for it in fresh if args.force or not it.done}
+            allowed = {it.key for it in fresh if args.force or not it.done or it.key in manual_values}
             write_atomic(path, apply(fresh_lines, [it for it in fresh if it.key in allowed], values))
     for rel, it, why in failures:
         print("НЕ ПЕРЕКЛАДЕНО (%s): %s:%d key=%s %s: %s"
@@ -1028,7 +1246,8 @@ def cmd_build(cfg, args):
 
 
 COMMANDS = {"extract": cmd_extract, "templates": cmd_templates, "scan": cmd_scan,
-            "translate": cmd_translate, "validate": cmd_validate, "build": cmd_build}
+            "translate": cmd_translate, "validate": cmd_validate, "build": cmd_build,
+            "review": cmd_review, "import-review": cmd_import_review}
 
 
 def main(argv=None):
@@ -1039,6 +1258,8 @@ def main(argv=None):
     p.add_argument("--limit", type=int, help="не більше N рядків за запуск")
     p.add_argument("--force", action="store_true", help="перекласти/розпакувати заново")
     p.add_argument("--allow-partial", action="store_true")
+    p.add_argument("--out", help="TSV-файл для review")
+    p.add_argument("file", nargs="?", help="TSV-файл для import-review")
     args = p.parse_args(argv)
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):

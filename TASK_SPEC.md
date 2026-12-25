@@ -1,14 +1,51 @@
-# TASK_SPEC — 2026-12-25 (Gemma 4 current launcher: low-context smoke)
+# TASK_SPEC — 2026-12-25 (review/import виправлень за стабільним key)
 
-## Контекст
-Після другого живого батча launcher externally змінено на Gemma 4 31B Heretic v2 з --max-context 65465. Запуск дав 503: KV потребує 5270 MiB при 0 MiB доступних. Nemo відновлено, production code/config не змінювалися.
+## Проблема
+Кеш прив'язаний до fp (конфіг+модель+glossary+промпт). Якщо конфіг зміниться, виправлення з рев'ю не застосувати. key стабільний (block:index:hash(source)), тому виправлення треба зберігати за key незалежно від fp.
 
-## Експеримент архітектора
-1. Зупинити лише ідентифіковані дерева Nemo 10107 і Gemma 10109; Mamay 10108 не чіпати.
-2. Запустити C:\basalt090\bin\basalt.exe напряму з поточним model path C:\local_models\gemma4-un\Gemma-4-31B-it-Heretic-v2-NVFP4-F8.basalt, alias gemma4-un, --kv fp8, --grammar, --host 127.0.0.1, --port 10109, але тимчасово --max-context 8192.
-3. Дочекатися health/models, виконати один малий chat smoke і лише за успіху запустити pipeline.py translate --config .mamay-config-gemma-live.json --only "Step 1/prologue5b.rpy" --limit 100 без --force.
-4. Після translate виконати validate і scan; у finally завжди зупинити Gemma, відновити Nemo 10107 і перевірити health.
-5. Не редагувати проектні code/config/.rpy/cache вручну; результати зафіксувати в LAB_LOG.md через наступне @coder-завдання.
+## Завдання @coder
+1. Додати в pipeline.py команду `review`: `python pipeline.py review [--only MASK] [--out PATH]`. Експортує TSV (табуляція, UTF-8) з колонками: key, file, speaker, en, uk, fp, model, config. Джерела: cache/translations.jsonl + parse() .rpy (en/speaker/file) + визначення config/model за fp через наявні *.json і .mamay-config-*.json (якщо невідомо — "?"). Default out: logs/cache_review.tsv. Не змінювати .rpy/cache.
+2. Додати команду `import-review`: `python pipeline.py import-review FILE.tsv [--config ...]`. Читає TSV з header (мінімум key, uk), для кожного рядка знаходить source/speaker у .rpy, перевіряє line_errors(source, uk, cfg, speaker). Валідні дописує в cache/manual.jsonl (поруч із cfg["cache"], append-only, рядки {"key": ..., "uk": ...}); невалідні пропускає з причиною. Друкує кількість imported/rejected. exit 0 якщо є хоч один imported або файл порожній; exit 2 якщо всі rejected.
+3. У cmd_translate: load_manual(cache_dir/manual.jsonl) -> dict key->uk (останній рядок перемагає). Для всіх items файлу: якщо key у manual і line_errors == [] і (not it.done or it.current != uk) -> values[key]=uk; такі рядки не йдуть у todo (без LLM). Manual має пріоритет над cache і над наявним .rpy. Якщо manual-значення невалідне — ігнорувати (як cache).
+4. Не змінювати config.json, .mamay-config-*.json, .rpy, cache/translations.jsonl, glossary.json. Не запускати живі сервери/переклад/lint/build.
+5. Додати GPU-free тести в test_pipeline.py: (a) manual override застосовується без LLM і перезаписує .rpy; (b) невалідний manual ігнорується; (c) import-review пише manual.jsonl і відхиляє невалідні; (d) review експортує en/uk/key.
+6. Запустити python -m py_compile pipeline.py test_pipeline.py і python -m unittest test_pipeline.py test_gemini_pool.py test_mamay_handoff.py. Дописати LAB_LOG.md. Commit/push не робити.
+
+# TASK_SPEC — 2026-12-25 (Gemma 4 26B: повернення 64K через --vram-reserve-mib 512)
+
+## Виміри (архітектор)
+26B A4B, --kv fp8, --max-context 65465 зі зменшеним резервом VRAM: --vram-reserve-mib 256 -> LOADED; --vram-reserve-mib 512 -> LOADED (reserve=512MiB). Дефолтний резерв 1024 MiB не лишав місця під KV.
+
+## Завдання @coder
+1. У C:/basalt090/start_basalt_10109.bat: --max-context 32768 -> 65465 і додати рядок --vram-reserve-mib 512 ^ (перед --grammar). Решта без змін.
+2. Дописати короткий рядок у LAB_LOG.md. Не змінювати код/config/.rpy/cache/glossary/тести; сервери не запускати; commit/push не робити.
+
+# TASK_SPEC — 2026-12-25 (Gemma 4 26B: стабільний контекст 32768)
+
+## Виміри (архітектор)
+26B A4B, --kv fp8: 32768 LOADED (двічі), 24576 LOADED; 49152 LOADED одноразово, але раніше падав (606 MiB KV проти 494 MiB вільної VRAM). --kv int8 моделлю не підтримується.
+
+## Завдання @coder
+1. У C:/basalt090/start_basalt_10109.bat змінити --max-context 49152 -> 32768; решта без змін.
+2. Дописати короткий рядок у LAB_LOG.md. Не змінювати код/config/.rpy/cache/glossary/тести; сервери не запускати; commit/push не робити.
+
+# TASK_SPEC — 2026-12-25 (повернення Gemma 4 на модель 26B A4B)
+
+## Причина
+Gemma 4 31B Heretic v2 (24.3 GiB) на RTX 5070 Ti 16 GiB залишає 0 MiB під KV: навіть --max-context 2048 падає з "0 MiB available". Модель фізично не вміщується. --kv-resident нею не підтримується.
+
+## Рішення користувача
+Повернутися до llmfan46_gemma-4-26B-A4B-it-ultra-uncensored-heretic-NVFP4-F8.basalt (17.2 GiB) у C:/local_models/gemma4-un, прибрати все, що стосується 31B.
+
+## Емпірична перевірка (архітектор)
+Direct Basalt з 26B: --max-context 49152 -> LOADED; 32768 -> LOADED.
+
+## Завдання @coder
+1. Оновити C:/basalt090/start_basalt_10109.bat: title "Basalt Gemma 4 26B A4B Heretic (10109)"; модель -> C:/local_models/gemma4-un/llmfan46_gemma-4-26B-A4B-it-ultra-uncensored-heretic-NVFP4-F8.basalt; --max-context 49152; решта (alias gemma4-un, --kv fp8, --grammar, --host 127.0.0.1, --port 10109) без змін. У .bat шляхи писати зі зворотними слешами як у поточному файлі.
+2. Перевірити проектні файли (крім .rpy/cache) на згадки 31B/Heretic-v2/65465 і прибрати їх, якщо є.
+3. Не змінювати pipeline.py, config.json, .mamay-config-gemma-live.json, .rpy, cache, glossary, тести. Сервери не запускати. Commit/push не робити.
+4. Записати короткий запис у LAB_LOG.md про відкат на 26B.
+
 # TASK_SPEC — 2026-12-25 (Gemma 4: другий живий батч після regression-тестів)
 
 ## Підстава

@@ -105,4 +105,17 @@ python pipeline.py validate — exit 0 за 21.948 s, помилок 0, непе
 Початковий temp-probe дав ModuleNotFoundError через sys.path; після додавання проекту до sys.path усі 4 пари пройшли. Перевірка OK: python -m py_compile pipeline.py test_pipeline.py — exit 0.
 Перевірка OK (system Python): python -m unittest test_pipeline.py test_gemini_pool.py test_mamay_handoff.py — 96 тестів OK. Мною змінено лише test_pipeline.py і LAB_LOG.md; config.json, .mamay-config-*.json, .rpy, cache/translations.jsonl, glossary.json, TASK_SPEC.md і живі сервери не змінювалися (TASK_SPEC.md уже мав незакомічені зміни архітектора).
 Живий переклад, Mamay, Nemo, lint/build і GUI не запускалися; commit/push немає. Статус: OK.
+2026-12-25 Відкат Gemma 4 на 26B A4B: повністю переписано C:\basalt090\start_basalt_10109.bat — модель llmfan46_gemma-4-26B-A4B-it-ultra-uncensored-heretic-NVFP4-F8.basalt, --kv fp8, --max-context 49152; дубль --kv int8 і 132072 прибрано.
+Перевірено проектні текстові файли (крім .rpy/cache): зайвих згадок 31B/Heretic-v2/65465/132072 поза TASK_SPEC.md не знайдено; TASK_SPEC.md не змінювався.
+Змінені C:\basalt090\start_basalt_10109.bat і LAB_LOG.md; pipeline.py, config.json, .mamay-config-gemma-live.json, .rpy, cache, glossary і тести не змінювалися; сервери/тести не запускали, помилок під час виконання не виникло, commit/push немає. Статус: OK.
+2026-12-25 Стабільний контекст Gemma 4 26B: у C:\basalt090\start_basalt_10109.bat замінено --max-context 49152 на 32768, решта bat без змін.
+Перевірка тексту: --max-context 32768 присутній, 49152 відсутній; код, config, .rpy, cache, glossary, тести й TASK_SPEC.md не змінювалися, сервери не запускалися, commit/push немає.
+Помилок під час змін не виникло. Статус: OK.
 
+2026-12-25 Gemma 4 26B: повернення 64K через --vram-reserve-mib 512.
+Змінені C:\basalt090\start_basalt_10109.bat і LAB_LOG.md; --max-context 32768 → 65465, перед --grammar додано --vram-reserve-mib 512; решта bat без змін.
+Перевірка тексту OK; код/config/.rpy/cache/glossary/тести/TASK_SPEC.md не змінювалися, сервери не запускалися, commit/push немає. Статус: OK.
+2026-12-25 review/import за стабільним key: додано команди review/import-review, UTF-8 TSV-експорт, append-only cache/manual.jsonl і manual overrides у cmd_translate; додано 4 GPU-free regression-тести.
+Змінені pipeline.py, test_pipeline.py і LAB_LOG.md; config.json, .mamay-config-*.json, .rpy, cache/translations.jsonl, glossary.json і TASK_SPEC.md не змінювалися; живі сервери, переклад, lint/build не запускалися, commit/push немає.
+Перевірки OK (system Python): python -m py_compile pipeline.py test_pipeline.py — exit 0; python -m unittest test_pipeline.py test_gemini_pool.py test_mamay_handoff.py — 100 тестів OK. Додатковий CLI review із --only/--out завершився exit 0, TSV містив ключі en/uk.
+Статус: OK.

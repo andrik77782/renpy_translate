@@ -257,6 +257,121 @@ class Test(unittest.TestCase):
                 self.assertIn(corrected if expected_calls else cached,
                               P.parse(path.read_text(encoding="utf-8"))[1][0].current)
 
+    def test_manual_override_rewrites_rpy_without_llm(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            path = root / "game/tl/ukrainian/script.rpy"
+            path.parent.mkdir(parents=True)
+            source_text = (
+                'translate ukrainian start:\n\n'
+                '    # e "Hello"\n'
+                '    e "Старий"\n'
+            )
+            path.write_text(source_text, encoding="utf-8")
+            item = P.parse(source_text)[1][0]
+            cache_dir = root / "cache"
+            P.append_manual(cache_dir / "manual.jsonl",
+                            [{"key": item.key, "uk": "Привіт"}])
+            cfg = {
+                "workspace": root, "cache": cache_dir / "translations.jsonl",
+                "glossary": root / "glossary.json",
+                "llm": {"base_url": "http://localhost/v1", "model": "m"},
+            }
+            args = type("Args", (), {"limit": None, "only": None, "force": False})()
+            with mock.patch.object(P, "ask_llm") as ask:
+                P.cmd_translate(cfg, args)
+            ask.assert_not_called()
+            current = P.parse(path.read_text(encoding="utf-8"))[1][0].current
+            self.assertEqual(current, "Привіт")
+
+    def test_invalid_manual_override_is_ignored(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            path = root / "game/tl/ukrainian/script.rpy"
+            path.parent.mkdir(parents=True)
+            source_text = (
+                'translate ukrainian start:\n\n'
+                '    # e "Hello [name]"\n'
+                '    e ""\n'
+            )
+            path.write_text(source_text, encoding="utf-8")
+            item = P.parse(source_text)[1][0]
+            cache_dir = root / "cache"
+            P.append_manual(cache_dir / "manual.jsonl",
+                            [{"key": item.key, "uk": "Привіт"}])
+            cfg = {
+                "workspace": root, "cache": cache_dir / "translations.jsonl",
+                "glossary": root / "glossary.json",
+                "llm": {"base_url": "http://localhost/v1", "model": "m"},
+            }
+            args = type("Args", (), {"limit": None, "only": None, "force": False})()
+            with mock.patch.object(P, "ask_llm", return_value={"0": "Привіт [name]"}) as ask:
+                P.cmd_translate(cfg, args)
+            ask.assert_called_once()
+            current = P.parse(path.read_text(encoding="utf-8"))[1][0].current
+            self.assertEqual(current, "Привіт [name]")
+
+    def test_import_review_appends_valid_and_rejects_invalid(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            path = root / "game/tl/ukrainian/script.rpy"
+            path.parent.mkdir(parents=True)
+            source_text = (
+                'translate ukrainian first:\n\n'
+                '    # e "Hello"\n'
+                '    e ""\n\n'
+                'translate ukrainian second:\n\n'
+                '    # e "Hello [name]"\n'
+                '    e ""\n'
+            )
+            path.write_text(source_text, encoding="utf-8")
+            items = P.parse(source_text)[1]
+            tsv = root / "review.tsv"
+            tsv.write_text(
+                "key\tuk\n" + items[0].key + "\tПривіт\n"
+                + items[1].key + "\tБез змінної\n", encoding="utf-8")
+            cfg = {"workspace": root, "cache": root / "cache/translations.jsonl",
+                   "glossary": root / "glossary.json"}
+            args = type("Args", (), {"file": str(tsv), "only": None})()
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                P.cmd_import_review(cfg, args)
+            self.assertIn("imported=1 rejected=1", output.getvalue())
+            manual = P.load_manual(root / "cache/manual.jsonl")
+            self.assertEqual(manual, {items[0].key: "Привіт"})
+
+    def test_review_exports_source_and_translation_by_key(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            path = root / "game/tl/ukrainian/script.rpy"
+            path.parent.mkdir(parents=True)
+            source_text = (
+                'translate ukrainian start:\n\n'
+                '    # e "Hello"\n'
+                '    e ""\n'
+            )
+            path.write_text(source_text, encoding="utf-8")
+            item = P.parse(source_text)[1][0]
+            cache = root / "cache/translations.jsonl"
+            cache.parent.mkdir(parents=True)
+            cache.write_text(json.dumps(
+                {"key": item.key, "uk": "Привіт", "fp": "unknown"},
+                ensure_ascii=False) + "\n", encoding="utf-8")
+            output = root / "logs/review.tsv"
+            cfg = {"workspace": root, "cache": cache,
+                   "glossary": root / "glossary.json"}
+            args = type("Args", (), {
+                "only": None, "out": str(output), "config": None,
+            })()
+            with mock.patch.object(P, "review_config_candidates", return_value=[]):
+                P.cmd_review(cfg, args)
+            with open(output, encoding="utf-8", newline="") as f:
+                rows = list(P.csv.DictReader(f, delimiter="\t"))
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["key"], item.key)
+            self.assertEqual(rows[0]["en"], "Hello")
+            self.assertEqual(rows[0]["uk"], "Привіт")
+
     def test_translate_batch_rejects_zero_retries(self):
         item = P.Item("key", "Hello", "narrator", 0, (0, 5), "")
         with self.assertRaisesRegex(ValueError, "retries"):
