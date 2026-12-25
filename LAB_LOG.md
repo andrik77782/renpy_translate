@@ -119,3 +119,7 @@ python pipeline.py validate — exit 0 за 21.948 s, помилок 0, непе
 Змінені pipeline.py, test_pipeline.py і LAB_LOG.md; config.json, .mamay-config-*.json, .rpy, cache/translations.jsonl, glossary.json і TASK_SPEC.md не змінювалися; живі сервери, переклад, lint/build не запускалися, commit/push немає.
 Перевірки OK (system Python): python -m py_compile pipeline.py test_pipeline.py — exit 0; python -m unittest test_pipeline.py test_gemini_pool.py test_mamay_handoff.py — 100 тестів OK. Додатковий CLI review із --only/--out завершився exit 0, TSV містив ключі en/uk.
 Статус: OK.
+2026-12-25 Повторний переклад за --keys: додано CLI-опцію FILE з одним key на рядок, вибірковий todo навіть для done-рядків і заборону --force; додано 2 GPU-free тести.
+Змінені pipeline.py, test_pipeline.py і LAB_LOG.md; config.json, .rpy, cache/translations.jsonl, glossary.json і TASK_SPEC.md не змінювалися; сервери/LLM не запускалися, commit/push немає.
+Перевірки OK (system Python): python -m py_compile pipeline.py test_pipeline.py — exit 0; python -m unittest test_pipeline.py test_gemini_pool.py test_mamay_handoff.py — 102 тести OK.
+Статус: OK.

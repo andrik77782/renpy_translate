@@ -1001,6 +1001,16 @@ def cmd_import_review(cfg, args):
 def cmd_translate(cfg, args):
     if args.limit is not None and args.limit < 0:
         die("--limit має бути >= 0")
+    key_filter = None
+    keys_file = getattr(args, "keys", None)
+    if keys_file:
+        if args.force:
+            die("--force із --keys заборонено")
+        try:
+            key_filter = {line.strip() for line in read_text(keys_file).splitlines()
+                          if line.strip()}
+        except OSError as e:
+            die("не вдалося прочитати %s: %s" % (keys_file, e))
     retries = cfg.get("retries", 3)
     if type(retries) is not int or retries < 1:
         die("retries має бути цілим числом не менше 1")
@@ -1025,8 +1035,12 @@ def cmd_translate(cfg, args):
             manual_keys.add(it.key)
             if not it.done or it.current != uk:
                 manual_values[it.key] = uk
-        todo = [it for it in items
-                if (args.force or not it.done) and it.key not in manual_keys]
+        if key_filter is None:
+            todo = [it for it in items
+                    if (args.force or not it.done) and it.key not in manual_keys]
+        else:
+            todo = [it for it in items
+                    if it.key in key_filter and it.key not in manual_keys]
         values = {it.key: it.source for it in todo if not translatable(it.source)}
         todo = [it for it in todo if it.key not in values]
         if not args.force:
@@ -1056,7 +1070,11 @@ def cmd_translate(cfg, args):
         if values:
             # Re-read so that edits made while the model was working are not lost.
             fresh_lines, fresh = parse(read_text(path))
-            allowed = {it.key for it in fresh if args.force or not it.done or it.key in manual_values}
+            allowed = {
+                it.key for it in fresh
+                if (args.force or not it.done or it.key in manual_values
+                    or (key_filter is not None and it.key in key_filter))
+            }
             write_atomic(path, apply(fresh_lines, [it for it in fresh if it.key in allowed], values))
     for rel, it, why in failures:
         print("НЕ ПЕРЕКЛАДЕНО (%s): %s:%d key=%s %s: %s"
@@ -1257,6 +1275,7 @@ def main(argv=None):
     p.add_argument("--only", action="append", help="маска файлів у tl/ukrainian, напр. step1*")
     p.add_argument("--limit", type=int, help="не більше N рядків за запуск")
     p.add_argument("--force", action="store_true", help="перекласти/розпакувати заново")
+    p.add_argument("--keys", help="лише key з FILE для translate (один key на рядок)")
     p.add_argument("--allow-partial", action="store_true")
     p.add_argument("--out", help="TSV-файл для review")
     p.add_argument("file", nargs="?", help="TSV-файл для import-review")
@@ -1268,6 +1287,8 @@ def main(argv=None):
     names = ["extract", "templates", "translate", "build"] if args.command == "all" else [args.command]
     if args.command == "all" and args.force:
         die("--force із all заборонено: запускайте extract/translate окремо")
+    if args.command == "translate" and args.force and args.keys:
+        die("--force із --keys заборонено")
     if args.command == "translate" and args.force and not args.only:
         die("--force для translate дозволено лише разом із --only")
     for name in names:

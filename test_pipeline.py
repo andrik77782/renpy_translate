@@ -952,6 +952,44 @@ class Test(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "--limit має бути >= 0"):
             P.cmd_translate({}, args)
 
+    def test_translate_keys_retranslates_only_selected_done_key(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            path = root / "game/tl/ukrainian/script.rpy"
+            path.parent.mkdir(parents=True)
+            source_text = (
+                'translate ukrainian first:\n\n'
+                '    # e "Hello"\n'
+                '    e "Старий"\n\n'
+                'translate ukrainian second:\n\n'
+                '    # e "Goodbye"\n'
+                '    e "Прощання"\n'
+            )
+            path.write_text(source_text, encoding="utf-8")
+            items = P.parse(source_text)[1]
+            keys = root / "keys.txt"
+            keys.write_text("\n" + items[0].key + "\n\n", encoding="utf-8")
+            cfg = {
+                "workspace": root, "cache": root / "cache/translations.jsonl",
+                "glossary": root / "glossary.json",
+                "llm": {"base_url": "http://localhost/v1", "model": "m"},
+            }
+            args = type("Args", (), {
+                "limit": None, "only": None, "force": False, "keys": str(keys),
+            })()
+            with mock.patch.object(P, "ask_llm", return_value={"0": "Привіт"}) as ask:
+                P.cmd_translate(cfg, args)
+            ask.assert_called_once()
+            payload = ask.call_args[0][2]
+            self.assertEqual([row["en"] for row in payload["lines"]], ["Hello"])
+            currents = [it.current for it in P.parse(path.read_text(encoding="utf-8"))[1]]
+            self.assertEqual(currents, ["Привіт", "Прощання"])
+
+    def test_translate_rejects_force_with_keys(self):
+        args = type("Args", (), {"limit": None, "force": True, "keys": "keys.txt"})()
+        with self.assertRaisesRegex(SystemExit, "--force із --keys заборонено"):
+            P.cmd_translate({}, args)
+
     def test_load_cache_skips_invalid_rows(self):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "cache.jsonl"
